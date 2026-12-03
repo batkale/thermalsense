@@ -85,6 +85,7 @@ local `cache/terrain-copernicus/points.json` held 200 entries, all
 | [backend/data/cog.py](backend/data/cog.py) | Minimal COG parsing shared by land cover and elevation: little-endian tiled DEFLATE, integer and float samples, horizontal and floating-point predictors |
 | [backend/data/landcover_client.py](backend/data/landcover_client.py) | ESA WorldCover 10 m via COG range reads. Off by default (`ENABLE_LANDCOVER`) |
 | [backend/data/circling_prior.py](backend/data/circling_prior.py) | Lagged per-cell climb rate from own beacon history. `update_index()` accumulates hourly and is wired into the scheduler; the *feature* is still evaluation-only |
+| [backend/data/igc.py](backend/data/igc.py), [backend/data/movebank.py](backend/data/movebank.py) | IGC flight logs and Movebank bird tracks → the seed's (ts, lat, lon, alt, vario, circling) rows: parser, turn rate and vario over a 20 s window, one row a minute, import ledger by content hash. See "IGC flight logs" |
 | [backend/data/archive.py](backend/data/archive.py) | Cold beacon archive: completed days as date-partitioned Parquet, kept forever. `purge_old_beacons` will not delete a day this has not written |
 | [backend/evaluation/](backend/evaluation/) | Frozen group-disjoint split, grouped AUC, bootstrap CIs, offline A/B harness. `--by-hour` scores within (day, cell, hour) — the unit one heatmap ranks over — while still cutting folds on the coarse key |
 | [backend/scripts/seed_historical.py](backend/scripts/seed_historical.py) | **Legacy, refuses to run without `--legacy`.** Not what `POST /seed` calls — that is `ThermalModel.seed_from_history`. Its rows have `alt_agl = 0`, v1 labels and a smaller meteo set, so the app sets them aside |
@@ -330,6 +331,46 @@ Breaking any of these has taken the app down or silently corrupted results befor
   positives first, Turkish or not. More data needs OGN receivers (İnönü,
   Babadağ) or flight logs by agreement (THK İnönü, ypforum, XContest,
   thermal.kk7.ch). The to-do list tracks both.
+- **IGC flight logs go through the seed's own pipeline** (since 3 Dec 2026,
+  `data/igc.py`). Copy `.igc` files into `config.IGC_DIR` (`/data/data/igc/`
+  on the VM). The nightly seed then imports up to `IGC_FILES_PER_RUN` (10)
+  new ones after its own run, and `POST /igc/import` does the same on demand.
+  The seed's bucket loop is now `ThermalModel._rows_to_buffer`, so a log row
+  gets exactly what a beacon gets: strict historical weather, the solar
+  floor, the AGL floor, the thermal-top ceiling and `_label_for`.
+  - **What a log lacks is derived over a 20 s window**, about one circle.
+    *circling* is the net ground-track turn rate above 8°/s, OGN's threshold
+    on `rot`. *vario* comes from pressure altitude (GNSS if absent).
+    *Altitude* is GNSS, because pressure altitude is ISA and can be 100 m off.
+  - **The window never bridges a gap.** A log sparser than one fix per 10 s
+    gives no rows.
+  - **Rows are thinned to one per minute per flight** (`IGC_SAMPLE_EVERY_S`).
+    Every fix of a 3 h log would be 10,000 near-copies of one aircraft.
+  - **Tows and motor climbs need no rule:** they are straight and climbing,
+    the band `_label_for` discards. A fix whose window holds an ENL/MOP
+    reading ≥ 500 is dropped, so a motor glider circling under power, or just
+    after shutdown, is never a positive.
+  - **A log is known by its content hash** (`imported.json` in the folder).
+    It is marked once a run has taken its rows, whatever the outcome, like
+    the catch-up marker. Delete its entry to import it again.
+    `/training/status` → `igc` shows counts only, because file names can
+    carry a pilot's name. The header is never read past the date.
+  - **XContest is not a source for this.** Its robots.txt disallows
+    `ClaudeBot` entirely and every crawler from `/track.php` (the IGC
+    download) and the flight search. Logs come from pilots themselves or by
+    agreement.
+  - **Tested on synthetic logs only so far.** The first real Turkish log is
+    the check that matters: compare its rows against the track in a viewer.
+  - **GPS-tracked soaring birds take the same path** (`data/movebank.py`).
+    Drop a Movebank CSV export into `IGC_DIR` beside the logs. Each animal's
+    fixes are split at pauses over 60 s, then go through `igc.derive`: a
+    circling, climbing stork is a positive, a straight, sinking one a true
+    absence. Only burst-mode tags count: the window needs 10 s of track, so
+    a tag that fixes every 5-15 min gives 0 rows rather than a guessed turn
+    rate. Every Movebank study has its own licence, often the owner's
+    permission, so read it before downloading. Altitude is taken from
+    height-above-msl, then height-above-ellipsoid (+30-40 m geoid offset
+    over Türkiye), then height-raw.
 - **The seed buys weather by the fortnight, not by the hour** (since 20 Nov
   2026). Open-Meteo bills a request up to 14 days long the same as one day, and
   `fetch_meteo_historical` asks for a whole day to keep one hour. So before its
@@ -723,6 +764,7 @@ Breaking any of these has taken the app down or silently corrupted results befor
 | `GET /healthz` | `{status, model_loaded}` |
 | `POST /train` | Admin. Background retrain |
 | `POST /seed?days_back=&limit=&reset=&priority_only=` | Admin. Rebuild the buffer from beacon history. Türkiye's rows always go first; `priority_only=true` takes those alone (see "Türkiye first") |
+| `POST /igc/import` | Admin. Import the next batch of `.igc` files from `IGC_DIR` and fit; the nightly seed does it by itself (see "IGC flight logs") |
 | `GET /verification/summary?days=` | Forecast ledger scorecard per horizon: statuses, within-forecast score for served / model / terrain / persistence with bootstrap CIs, hotspot hit rate vs chance, pooled score, Brier |
 | `GET /verification/examples?status=&horizon_min=&limit=` | Recent forecasts with one status, always with the issued/scored counts they were picked from |
 | `GET /verification/forecast/{id}` | One recorded forecast, its outcome and its pooled grid, for replay |
