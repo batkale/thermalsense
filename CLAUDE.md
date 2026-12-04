@@ -309,11 +309,36 @@ Breaking any of these has taken the app down or silently corrupted results befor
     result and makes it once only, whatever the outcome: a run that died
     halfway may already have added rows. `/training/status` shows it as
     `priority_catchup`. Delete the marker to run it again.
+  - **On the live node the catch-up never ran: it was done by hand first.**
+    `POST /seed?days_back=37&priority_only=true` ran at 10:36 UTC on 27 Nov,
+    before #36 deployed (10:50), and added 252 rows from the VM's archive.
+    The marker was then written by hand with that result (its `how` field
+    says so), because the catch-up would have taken the same rows again.
+    **Deleting the marker now duplicates them.**
+  - **The VM's archive has no 24 Oct–6 Nov** (it holds 21–23 Oct, then 7 Nov
+    on). The laptop's `backend/archive/beacons` (17–18 Aug, 16 Sep–5 Nov)
+    still held those days, so every Turkish row on the 49 days the VM lacks
+    was seeded locally at the VM's commit and merged into the live buffer
+    (27 Nov, 11:05 UTC, app stopped 13 s). 2,968 beacons gave 1,409 rows,
+    one of them a beacon the buffer already held, which was dropped. Türkiye
+    went from 79 rows (13 positives) to 1,739 (174); a week later it was
+    1,751. 68% of the merged rows are Babadağ/Ölüdeniz. They are kept as
+    `/data/models/tr_local_archive_0817_1105.npz`, and the buffer before as
+    `training_buffer.npz.bak-pre-tr-local-merge-20261127-110534`.
+  - **The box reaches Armenia.** Copernicus has no tile at N40 or N41 E044,
+    so the 59 merged rows around Yerevan carry NaN in columns 22–29
+    (unknown, per invariant 10). XGBoost treats them as missing, and they do
+    not start the fill-in that holds fits: only `load()` widening a narrower
+    buffer does.
   - **An empty hot DB no longer ends the seed early.** It returned "no rows"
     whenever the hot DB had nothing labelable in its window, before reading a
     single archived day. Two quiet November days leave the hot DB with no
     Turkish row at all, so every Türkiye backfill would have found nothing.
-    It now returns early only when there is no archive either.
+    It now returns early only when there is no archive either. A hot DB with
+    no rows at all still reads no archive: the seed reads the archived days
+    before the DB's first day, and there is none. Only a scratch rebuild
+    meets that; give its DB one unlabelable row (vario 0) dated after the
+    last day wanted.
 
   **This is not much data, and the feed cannot give more.** Measured on the
   52-day archive (17 Aug–5 Nov): OGN heard 143 soaring aircraft over Türkiye
