@@ -6,6 +6,7 @@ import '@fontsource-variable/archivo/wdth.css';
 // B612 Mono — the face Airbus commissioned for cockpit displays — for figures.
 // Latin only: it has no ğ, ş or İ, so it is never applied to translated text.
 import '@fontsource/b612-mono/400.css';
+import '../theme/brand.css';
 import './landing.css';
 import Landing from './Landing.jsx';
 import { LanguageProvider } from '../i18n/LanguageContext.jsx';

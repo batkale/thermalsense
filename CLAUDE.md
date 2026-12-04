@@ -93,7 +93,8 @@ local `cache/terrain-copernicus/points.json` held 200 entries, all
 | [frontend/src/components/CompareLayer.jsx](frontend/src/components/CompareLayer.jsx) | Raw data / product comparison: the before/after divider, the raw-inputs canvas and the two caption cards |
 | [frontend/src/components/Thermal3D.jsx](frontend/src/components/Thermal3D.jsx), [frontend/src/services/thermal3d.js](frontend/src/services/thermal3d.js) | The 3D view of one scan (2B/3B switch, `?view=3d`): renderer, camera, picking and caption in the component; terrain, ground texture, thermal columns, ceiling, labels and aircraft as plain three.js builders in the service. Lazy-loaded, so three.js is its own chunk |
 | [frontend/src/i18n/strings.js](frontend/src/i18n/strings.js) | TR/EN dictionaries — must stay in key parity |
-| [frontend/about.html](frontend/about.html), [frontend/src/landing/](frontend/src/landing/) | Landing page at `/about`, written as a scrolling pre-seed pitch about low-altitude fixed-wing UAVs (civil / dual-use framing): a second page of the same Vite build, not a route in the app. Own stylesheet and own TR/EN dictionary (`landing/strings.js`); language and theme come from the app's two providers, so both are one choice across the two pages |
+| [frontend/about.html](frontend/about.html), [frontend/src/landing/](frontend/src/landing/) | Landing page at `/about`, written as a short scrolling pitch for ThermalSense as aviation software (paraglider and glider pilots first, low-altitude fixed-wing UAVs next; civil / dual-use), then a closed appendix of evidence: a second page of the same Vite build, not a route in the app. Own stylesheet and own TR/EN dictionary (`landing/strings.js`); language and theme come from the app's two providers, so both are one choice across the two pages |
+| [frontend/src/theme/brand.css](frontend/src/theme/brand.css), [docs/brand-guidelines.md](docs/brand-guidelines.md) | The one palette (`--ts-*` primitives) both pages map their tokens onto, and the brand guide that documents it. Change a colour in both |
 | [DEPLOY.md](DEPLOY.md) | Hosting rationale, sizing, TLS, operating runbook |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Data flow, feature pipeline, training loop, resource budget |
 
@@ -891,19 +892,67 @@ before it, the catch-all served the map app for any path that was not an exact
 file name. The map app stays at `/`, so `?compare=1` and `?panel=training`
 links keep working; the landing page links to both.
 
-- **It is a pre-seed pitch**, fourteen sections that scroll as one page,
-  about **low-altitude fixed-wing UAVs** (below ~10,000 ft — the band thermals
-  form in). Rewritten 17 Nov 2026 after the TUSAŞ HANGAR BİGG mentor review,
-  whose wording rules sit at the top of `landing/strings.js` and bind every
-  edit: never a bare "İHA"/"UAV" (it reads as a quadcopter), no "long/high
-  endurance" class name (LALE is gone), "termal verisi" not "planör verisi",
-  civil/dual-use rather than "defence is our main target", flight *duration*
-  never range, no diverting from the mission for a thermal, no internet and
-  no extra hardware on the aircraft — maps are made before flight and handed
-  to the GCS. It carries three kinds of figure and must keep them apart:
-  published third-party results (soaring flight tests, the market reports),
-  each linked, with a bibliography as the last section; our own scores; and
-  labelled assumptions (the 1 / (1 − f) calculator, the SOM line).
+- **It is a short pitch for aviation software, then a closed appendix**
+  (rewritten 1 Dec 2026 after the second İsmet Bey meeting and Tolga's
+  review). **The hook comes first**, because a visitor should be convinced
+  with the least scrolling (the founder's call, same day): at 1280 × 800 the
+  cover alone holds the claim, the blind-search-against-a-map picture, the
+  live thermal count, both buttons and three figures, and on a phone the
+  picture sits right under the buttons. Then how it works (the problem folded
+  into its first line), product, use cases, market, competition, team,
+  milestones with TRL, business model canvas and the call. İsmet Bey's deck
+  order (team and milestones second) is for the slide deck, not this page;
+  check the first screen at both sizes after any change to the cover. The
+  rules from that review sit first in the header of
+  `landing/strings.js`: **we make software, not aircraft**, so the market is
+  sized as UAV software (TAM) and flight-planning software (SAM), never as the
+  fixed-wing platform market the old TAM used; paragliding and gliding lead,
+  because that is where thermals are used today and where a field trial can
+  happen before any UAV test; civil first, public safety as the dual-use
+  extension, and no pitch for longer military patrols; use cases as personas
+  under paraglider / glider / UAV, then civil vs public safety naming who uses
+  it; every organisation named is a target, never a partner, and the page
+  says there is no agreement yet; competitors one per column; revenue is a
+  hypothesis until customer interviews, so no revenue figure. The TUSAŞ
+  HANGAR BİGG rules of 17 Nov still bind under them: never a bare
+  "İHA"/"UAV" (it reads as a quadcopter), no "long/high endurance" class
+  name, "termal verisi" not "planör verisi", flight *duration* never range,
+  no diverting from the mission for a thermal, no internet and no extra
+  hardware on the aircraft — maps are made before flight and handed to the
+  GCS. It carries three kinds of figure and must keep them apart: published
+  third-party results (soaring flight tests, market reports, the Babadağ
+  flight count), each linked, with the bibliography in the appendix; our own
+  scores; and labelled assumptions (the 1 / (1 − f) calculator, the TRL
+  levels, the canvas).
+- **The appendix is closed `<details>` panels**: the horizon table, the
+  flight-time calculator, the chronology and the references — "show the
+  20%". `useOpenTargetDetails` opens a panel when a link or a loaded URL
+  points into it (`#horizon` from the chronology's ThermalSense row). Its
+  first version read `id && getElementById(id)`, which is `''` with no hash,
+  and `''?.closest` threw and blanked the whole page: test it with and
+  without a hash.
+- **Its colours are the map's, and so are the map app's** (1 Dec 2026, the
+  founder asked for stronger colour, less of a template look, and one palette
+  for both pages): cobalt `#1554f0` for a clear thermal day, navy, and the
+  heat ramp of `services/thermalColor.js`. The raw values live once, in
+  `src/theme/brand.css` (`--ts-*` primitives), imported by both entry points;
+  `index.css` and `landing.css` only map roles onto them, so neither writes a
+  brand hex. `docs/brand-guidelines.md` is the human-readable source (palette,
+  contrast, type, voice, tones, buttons): change a colour in both. The map
+  legend's gradient is the real ramp now; it used to be an approximation
+  (`20,180,255 → 80,255,80 → …`) that matched no cell on the map. The cover's ground,
+  `HeatBand`, is a strip of cells drawn with `thermalRGB` itself. Sections
+  take a tone class (`tone-sky`, `tone-night`, `tone-heat`, or none for the
+  page) that only redefines the tokens, so a new section picks a tone and
+  needs no colours of its own. No slide counters and no tracked capitals:
+  both read as a template, and Turkish uppercasing turns "Windy" into
+  "WİNDY".
+- **Team, contact and organisation names are data, chosen by the founders
+  on 1 Dec 2026**: `TEAM` and `CONTACT_EMAIL` in `Landing.jsx` (the 5–10
+  minute feedback call is a `mailto:`); the target organisations are lists
+  in `strings.js` (`pg*Items`). The competition matrix keeps product names in
+  their own casing: Turkish `text-transform: uppercase` turns "Windy" into
+  "WİNDY".
 - **The horizon table is the ledger, copied.** `HORIZONS` in `Landing.jsx`
   is `/verification/summary?days=30` from the live node on 17 Nov 2026. It
   shows what the ledger shows: whether/when-there-is-lift (pooled AUC) holds
@@ -911,21 +960,27 @@ links keep working; the landing page links to both.
   15 min. The 6 h row reads "being measured" until 360 (added to
   `LEDGER_HORIZONS_MIN` that day) has results — never fill it with a guess.
 - **No figure on it claims how much ThermalSense extends endurance** — that
-  is unmeasured, and the page says so. The calculator is `1 / (1 − f)` on a
+  is unmeasured, and the page says so. The cover headline "Termallerle iki kat
+  uzun uçun" (1 Dec 2026, the founder asked for bolder, minimal copy) is a
+  claim about thermals: 2× sits inside the published 1.6×–4.3×, and
+  `coverNote` under it gives that range and says the map's own share is
+  measured in the field trial. Keep the note with the headline. The calculator is `1 / (1 − f)` on a
   stated assumption; the map's effect on f is presented as the hypothesis the
   pilot project would measure. Keep it that way: a defence buyer will ask for
   the source of every number.
 - **Its numbers are copies.** The scores (16 Nov 2026 run, below) are written
   out in `Landing.jsx` `SCORES` and in `landing/strings.js` (`scoreMeta`,
-  `scoreHonest`); the horizon table in `HORIZONS`; market figures and prices
-  in `strings.js` with their sources in its header. Re-measure one here and change it there. "Better than any
+  `scoreHonest`); the horizon table in `HORIZONS`, and the cover's
+  0.69–0.72 (`proof3Fig`) is its pooled range from 15 min to 2 h; market
+  figures and prices in `strings.js` with their sources in its header.
+  Re-measure one here and change it there. "Better than any
   single input" is a point-estimate statement — the sun-angle baseline's
   interval overlaps the model's.
-- **Section 08 is a sourced chronology of the field** (added 20 Nov 2026):
-  `TIMELINE` in `Landing.jsx`, 17 publications from 1980 to Aug 2026 in
+- **The appendix holds a sourced chronology of the field** (added 20 Nov
+  2026): `TIMELINE` in `Landing.jsx`, 17 publications from 1980 to Aug 2026 in
   four tracks (physics, in-flight soaring control, maps from flight data, AI
-  weather), then one ThermalSense row that links up to sections 05 and 07
-  rather than repeating figures. Each source with a `cite` is appended to the
+  weather), then one ThermalSense row that links to the product slide and the
+  horizon table rather than repeating figures. Each source with a `cite` is appended to the
   bibliography (`BIBLIOGRAPHY`); one without must already be in `REFS`, and a
   dev build warns otherwise. The "frontier" lines (`fr*`) claim only what that
   survey did *not find* — never that nobody does it. Two dates were left out
@@ -935,7 +990,12 @@ links keep working; the landing page links to both.
 - **Its copy lives in `landing/strings.js`, not `i18n/strings.js`**, so the
   map app's bundle does not carry a page of prose. Invariant 5 still holds: no
   string in a component, every key in both languages. A dev build warns in the
-  console on a missing key.
+  console on a missing key, which nobody saw when a scripted edit on 1 Dec
+  2026 deleted 221 English keys at once (a lazy regex matched from one
+  value's ending to a later one); the page fell back to Turkish and rendered
+  without an error. `tests/test_landing_strings.py` now fails on any key or
+  list-length mismatch. Edit that file by key, line by line, never with a
+  regex that can span values.
 - **`--mono` (B612 Mono) is Latin-only** — no ğ, ş or İ. It is for figures;
   translated text set in it falls back glyph by glyph. Decimals are set in the
   tabular sans instead, because a monospaced Turkish decimal comma reads as
