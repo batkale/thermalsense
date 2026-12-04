@@ -1,0 +1,64 @@
+/* ---------------------------------------------------------------------------
+   ThermalSense brand primitives — the one palette for both pages.
+
+   Layer 1 of three (docs/brand-guidelines.md is the source of truth):
+     primitives  here: raw values, named for what they are
+     semantic    index.css (map app) and landing/landing.css (/about): roles
+                 such as --bg-chrome or --ink, set per theme and per tone
+     component   a few per-component tokens on top (button fill, focus ring)
+
+   Nothing outside this file writes a brand hex. To change a colour, change
+   it here and in the guidelines together.
+
+   The heat ramp is services/thermalColor.js, the scale every heatmap cell
+   and 3D column is drawn with; its four stops are copied here so CSS (the
+   map legend, the landing page) can draw the same ramp. Change both
+   together.
+   --------------------------------------------------------------------------- */
+:root {
+  /* Cobalt: a clear thermal day. The brand colour. */
+  --ts-cobalt-200: #b9cdff;
+  --ts-cobalt-300: #8fb3ff;
+  --ts-cobalt-400: #5b92ff;   /* cobalt on navy: 5.7:1 on --ts-navy-900 */
+  --ts-cobalt-500: #1554f0;   /* the brand cobalt: white on it is 5.9:1 */
+  --ts-cobalt-600: #0f45d6;
+  --ts-cobalt-700: #1b44a8;
+  --ts-cobalt-800: #17306b;
+
+  /* Navy: night, and the ink of the light theme. Blue, never near-black. */
+  --ts-navy-950: #050e26;
+  --ts-navy-900: #0a1a3f;
+  --ts-navy-850: #0f2250;
+  --ts-navy-800: #12275a;
+  --ts-navy-700: #24396e;
+  --ts-navy-600: #3a5490;
+  --ts-navy-500: #5a6b92;
+  --ts-navy-450: #6b80b3;
+  --ts-navy-400: #8fa3d1;
+  --ts-navy-300: #bfcdee;
+  --ts-navy-200: #d3dcef;
+  --ts-navy-100: #e6ecf8;
+  --ts-navy-50:  #f4f7fd;
+  --ts-white:    #ffffff;
+  --ts-snow:     #f2f6ff;     /* white text on navy, a touch cooler */
+
+  /* Heat: the map's scale (services/thermalColor.js), low to high. */
+  --ts-heat-0: rgb(20, 120, 255);
+  --ts-heat-1: rgb(20, 255, 255);
+  --ts-heat-2: rgb(255, 255, 0);
+  --ts-heat-3: rgb(255, 25, 0);
+
+  /* Heat accents for type and surfaces: warm means lift, nothing else. */
+  --ts-sun:        #ffd23f;   /* on navy and cobalt, large or bold only on cobalt */
+  --ts-orange:     #ff7a1a;   /* a surface: navy text on it is 6.5:1 */
+  --ts-orange-300: #ff8a3d;   /* lift on dark */
+  --ts-red:        #d42e12;   /* lift on light: 5.0:1 on white */
+
+  /* Signals (map app). */
+  --ts-green-300: #6fd39a;
+  --ts-green-700: #157347;
+  --ts-amber-300: #f2b25c;
+  --ts-amber-800: #9c5208;
+  --ts-coral-300: #ff7f78;
+  --ts-coral-800: #b42318;
+}
