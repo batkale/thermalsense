@@ -124,6 +124,14 @@ def _catchup_marker_in_tmp(tmp_path, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _igc_dir_in_tmp(tmp_path, monkeypatch):
+    """The IGC drop folder and its imported.json: a test that runs the nightly
+    job must not import, or mark as imported, a real flight log."""
+    import config
+    monkeypatch.setattr(config, "IGC_DIR", tmp_path / "igc")
+
+
+@pytest.fixture(autouse=True)
 def _ledger_in_tmp(tmp_path, monkeypatch):
     """And the forecast ledger, so no test writes into a real one."""
     import config

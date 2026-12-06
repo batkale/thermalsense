@@ -312,6 +312,17 @@ PRIORITY_SEED_LIMIT = int(os.getenv("PRIORITY_SEED_LIMIT", "2000"))
 PRIORITY_CATCHUP_DAYS = float(os.getenv("PRIORITY_CATCHUP_DAYS", "60"))
 PRIORITY_CATCHUP_MARKER = DATA_DIR / "data" / "priority_catchup.json"
 
+# IGC flight logs (data/igc.py): the Turkish training data OGN cannot give.
+# Copy .igc files into IGC_DIR on the data volume; the nightly seed imports up
+# to IGC_FILES_PER_RUN new ones after its own run, and POST /igc/import does
+# the same on demand.  A batch, not everything at once, for the reason
+# SEED_TIME_BUDGET_S exists: one log thinned to a row a minute is ~100-200
+# rows, and the seed's 2,000 rows already take ~20 of its 30 minutes.
+IGC_DIR            = DATA_DIR / "data" / "igc"
+IGC_FILES_PER_RUN  = int(os.getenv("IGC_FILES_PER_RUN", "10"))
+IGC_SAMPLE_EVERY_S = float(os.getenv("IGC_SAMPLE_EVERY_S", "60"))
+IGC_TIME_BUDGET_S  = float(os.getenv("IGC_TIME_BUDGET_S", "900"))
+
 # Wall-clock ceiling for one seed run.  The live sampler has had
 # SAMPLE_TIME_BUDGET_S since the quota work; the seed had no deadline at all,
 # which is the asymmetry that took the box down on 18 Sep 2026 — it stopped only
