@@ -740,6 +740,23 @@ Breaking any of these has taken the app down or silently corrupted results befor
   same rows were the first summer-like re-measure of the null columns:
   clouds (47% coverage, Africa only) +0.003 to +0.008 by hour, flux −0.008 to
   +0.001, every interval spanning zero — still nothing.
+- **Hyperparameters, ensembles and the thermal-top ratio are not worth their
+  CPU, measured 6 Dec 2026** (6 Nov buffer with hires terrain, 43,018 rows,
+  1,909 units by hour, 1,164 by day, seeds 0–2, each paired against the
+  production fit × the equator-facing multiplier). By hour: shallower trees
+  (depth 4, lr 0.05, min_child_weight 10, lambda 5) +0.004 / +0.006 /
+  +0.003; deeper (depth 6, lr 0.03, colsample 0.7) +0.003 / +0.007 /
+  +0.001; three production fits averaged +0.003 / +0.005 / +0.001; height
+  over the thermal top as two extra columns +0.002 / +0.003 / −0.004. One
+  seed of each of the first three clears zero, none by day. The cost is the
+  serving path: production early-stops at 46–73 trees, the shallow fit at
+  157–286 and the deep one at 151–238, so the 50-pass prediction over a
+  40,401-cell grid (2M rows, two threads) goes from 0.46–0.68 s to
+  1.27–2.02 s and 1.60–2.33 s; the ensemble triples it by construction.
+  On two cores where prediction is the bottleneck, +0.004 does not pay for
+  that. If it is ever wanted, buy the time back from `_MC_SAMPLES` first.
+  **The terrain multiplier stays:** the model alone scores −0.001 / −0.014
+  / −0.012 against it.
 - **Quality gate:** the challenger and the serving model are scored on identical
   rows from a *frozen, group-disjoint* benchmark (`evaluation/holdout.py`), and
   the challenger is **rejected only when the paired bootstrap CI
