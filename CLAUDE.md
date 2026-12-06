@@ -772,6 +772,25 @@ Breaking any of these has taken the app down or silently corrupted results befor
   6 Nov, so no score recorded above changes. The older one-off harnesses
   (`lst`, `energy_budget`, `drift_terrain`, `thermal_blocks`, ...) do not
   drop it; route a new measurement through the three that do.
+- **The NWP heat flux knows how thermic a day is, but the weather columns
+  already know it, measured 6 Dec 2026** (`evaluation/strength.py`; 6 Nov
+  buffer, 38,943 rows with flux, 39 days, folds and bootstrap by day,
+  seeds 0–2). The buffer holds labels, not climb rates, so strength is
+  proxied per (day, cell, hour) unit: the share of labelled aircraft
+  climbing-circling (364 units with ≥ 20 rows, median 9.7%) and the p90
+  height of the climbs (258 units with ≥ 5, median 1,003 m AGL). Alone,
+  sensible heat flux is the best single predictor of the share (Spearman
+  +0.48, its 3 h mean +0.48; boundary layer +0.45, radiation +0.44); for
+  height the thermal top leads (+0.81; flux +0.54–0.62). Added to a model of
+  production's weather, time and place columns: share +0.001 / +0.014 /
+  −0.007, height +0.017 / +0.008 / +0.002, row-level pooled AUC +0.003 /
+  +0.005 / +0.003 (every interval touching zero). That weather model alone
+  scores 0.73–0.75 pooled — weather answers "is there lift" far better than
+  terrain answers "where" (0.61) — so the flux is redundant there, not
+  useless. Oct–Nov only, and only days someone flew: a day nobody flew
+  because it was dead never enters the buffer, so the "whether" half is
+  measured on flying days only. Raw climb rates sit in the VM's archive;
+  re-measure on them and on a summer buffer.
 - **Quality gate:** the challenger and the serving model are scored on identical
   rows from a *frozen, group-disjoint* benchmark (`evaluation/holdout.py`), and
   the challenger is **rejected only when the paired bootstrap CI
