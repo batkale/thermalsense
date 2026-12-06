@@ -136,7 +136,10 @@ def weather_for_rows(cells, ts, runs: dict) -> dict:
 # --- population ---------------------------------------------------------------
 
 def load(buffer: str, hires: str | None = None):
-    """The rows a production fit sees (learning_curve.load_population), and their mask."""
+    """The rows a production fit sees (learning_curve.load_population), and their mask.
+
+    Less the confirmation slice (holdout.CONFIRM_DOY), which development never scores.
+    """
     from data.meteo_client import is_fallback_row
     from evaluation.energy_budget import _fingerprint
     from models.thermal_model import _fit_rows, _plausible_coords
@@ -152,7 +155,8 @@ def load(buffer: str, hires: str | None = None):
         if np.isnan(h[:, 0]).mean() > 0.02:
             raise SystemExit(f"{hires}: more than 2% of rows have no terrain")
         X = np.column_stack([X, h])
-    keep = _plausible_coords(X) & ~is_fallback_row(X)
+    from evaluation.holdout import confirmation_mask
+    keep = _plausible_coords(X) & ~is_fallback_row(X) & ~confirmation_mask(X)
     keep[keep] = _fit_rows(X[keep])
     return X[keep], y[keep], keep, fp
 

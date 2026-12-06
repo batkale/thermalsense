@@ -128,7 +128,8 @@ def load_population(path: str) -> tuple[np.ndarray, np.ndarray, dict]:
     load() drops rows that are not coordinates on Earth and rows built from the
     synthetic weather fallback; fit_and_gate then keeps only `_fit_rows` (the
     AGL floor and the thermal top).  Both are applied here, so the population
-    is the one the gate scores — not the file as written.
+    is the one the gate scores — not the file as written.  The confirmation
+    slice (holdout.CONFIRM_DOY) is dropped too: development never scores it.
     """
     from data.meteo_client import is_fallback_row
     from models.thermal_model import _fit_rows, _plausible_coords
@@ -140,8 +141,12 @@ def load_population(path: str) -> tuple[np.ndarray, np.ndarray, dict]:
         raise SystemExit(f"buffer has {X.shape[1]} features, expected {FEATURE_COUNT}")
 
     info = {"file_rows": len(y), "file_positives": int(y.sum()), "width": X.shape[1]}
+    from evaluation.holdout import confirmation_mask
     keep = _plausible_coords(X) & ~is_fallback_row(X)
     info["load_dropped"] = int((~keep).sum())
+    conf = keep & confirmation_mask(X)
+    info["confirm_dropped"] = int(conf.sum())
+    keep &= ~conf
     X, y = X[keep], y[keep]
     fit = _fit_rows(X)
     info["fit_dropped"] = int((~fit).sum())

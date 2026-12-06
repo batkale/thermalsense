@@ -757,6 +757,21 @@ Breaking any of these has taken the app down or silently corrupted results befor
   that. If it is ever wanted, buy the time back from `_MC_SAMPLES` first.
   **The terrain multiplier stays:** the model alone scores −0.001 / −0.014
   / −0.012 against it.
+- **21–30 November is the confirmation slice, agreed 6 Dec 2026**
+  (`holdout.CONFIRM_DOY`, `confirmation_mask`). Dozens of ideas have been
+  scored on the same buffer, and the best of many noisy deltas looks like a
+  win even when nothing works. So `evaluate.py`, `learning_curve.py` and
+  `day_ahead.py` drop those days (`evaluate.py` says how many), and
+  `evaluate.py --confirm` scores only them, with a model fitted on every other
+  day. Run it once per decision, after development has picked the change:
+  each run is appended to `DATA_DIR/confirmation_runs.jsonl` and the output
+  says which run on the slice it is. The live model and the gate still train
+  and score on those days; the slice binds offline decisions only. Day of
+  year, because the year is not recoverable: in a leap year it is 20–29 Nov,
+  and later Novembers join it. Every buffer measured before this ends on
+  6 Nov, so no score recorded above changes. The older one-off harnesses
+  (`lst`, `energy_budget`, `drift_terrain`, `thermal_blocks`, ...) do not
+  drop it; route a new measurement through the three that do.
 - **Quality gate:** the challenger and the serving model are scored on identical
   rows from a *frozen, group-disjoint* benchmark (`evaluation/holdout.py`), and
   the challenger is **rejected only when the paired bootstrap CI

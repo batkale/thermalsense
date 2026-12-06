@@ -104,6 +104,30 @@ def decision_ids(X: np.ndarray) -> np.ndarray:
     return group_ids(X) * 24 + hour
 
 
+# The confirmation slice, agreed on 6 Dec 2026: every row dated 21-30 November
+# (UTC).  Dozens of ideas have been scored against the same buffer, and picking
+# the best of many noisy deltas finds a winner even when nothing works.  So
+# development scoring never sees these days, and `evaluate --confirm` scores
+# them -- once per decision, every run logged -- with a model fitted on all the
+# other days.  Dated by day of year because the year is not recoverable from
+# the cyclic columns (see group_ids): in a leap year the slice is 20-29 Nov,
+# and every later year's 21-30 Nov joins it.  Buffers exported before 21 Nov
+# 2026 hold none of it, so every score recorded before this date stands.
+CONFIRM_DOY = (325, 334)
+
+
+def row_doy(X: np.ndarray) -> np.ndarray:
+    """Day of year (tm_yday, 1-365) per row, from the cyclic day columns."""
+    doy = np.round(_decode_cyclic(X[:, _COL_DOY_SIN], X[:, _COL_DOY_COS], 365)).astype(np.int64)
+    return np.where(doy == 0, 365, doy)
+
+
+def confirmation_mask(X: np.ndarray) -> np.ndarray:
+    """Rows in the confirmation slice. Development scoring drops them."""
+    doy = row_doy(X)
+    return (doy >= CONFIRM_DOY[0]) & (doy <= CONFIRM_DOY[1])
+
+
 def _side(gid: int, salt: bytes, modulus: int) -> bool:
     """True when this group falls on the selected side of a salted hash split."""
     digest = hashlib.blake2b(str(gid).encode(), key=salt, digest_size=8).digest()
