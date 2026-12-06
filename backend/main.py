@@ -7,7 +7,7 @@ from typing import Annotated
 import secrets
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
-import asyncio, json, logging
+import asyncio, json, logging, time
 import numpy as np
 from datetime import datetime, timezone, timedelta
 from data.ogn_client      import fetch_ogn_gliders, start_ogn_stream, fetch_glider_track, drain_beacon_buffers, beacon_cursor, is_thermal_evidence, flush_beacons, purge_old_beacons
@@ -1027,10 +1027,33 @@ def _cluster_circling(gliders: list[dict], radius: float = 0.012) -> list[dict]:
     return clusters
 
 
+# The scorecard bootstraps every scored forecast in the window, and the ledger
+# only changes when the scoring job runs (every 15 min).  A public endpoint
+# that recomputes a month of forecasts per request would hand anyone a way to
+# keep both cores busy, so answers are kept for VERIFICATION_CACHE_S and one
+# computation runs at a time; a second request for the same window waits for
+# the first instead of starting its own.
+VERIFICATION_CACHE_S = 600
+_verification_cache: dict[float, tuple[float, dict]] = {}
+_verification_lock = asyncio.Lock()
+
+
 @app.get("/verification/summary")
 async def verification_summary(days: Annotated[float, Query(gt=0, le=365)] = 30):
     """Per-horizon scorecard of recorded forecasts against what gliders did."""
-    return await asyncio.to_thread(ledger.horizon_summary, LEDGER_DB_PATH, days)
+    key = round(days, 3)
+    hit = _verification_cache.get(key)
+    if hit and time.monotonic() - hit[0] < VERIFICATION_CACHE_S:
+        return hit[1]
+    async with _verification_lock:
+        hit = _verification_cache.get(key)
+        if hit and time.monotonic() - hit[0] < VERIFICATION_CACHE_S:
+            return hit[1]
+        out = await asyncio.to_thread(ledger.horizon_summary, LEDGER_DB_PATH, days)
+        if len(_verification_cache) > 16:
+            _verification_cache.clear()
+        _verification_cache[key] = (time.monotonic(), out)
+        return out
 
 
 @app.get("/verification/examples")
