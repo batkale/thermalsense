@@ -301,3 +301,28 @@ def test_terrain_multiplier_favours_south_facing_slopes():
     feat[1, 4] = 0.0         # north-facing
     south, north = m._terrain_multiplier(feat)
     assert south > north
+
+
+def test_terrain_multiplier_favours_north_facing_slopes_in_the_southern_hemisphere():
+    m = ThermalModel()
+    feat = np.zeros((2, 21))
+    feat[:, 0] = -33.9       # Cape Town
+    feat[:, 3] = 10.0
+    feat[0, 4] = 180.0       # south-facing: away from the sun there
+    feat[1, 4] = 0.0         # north-facing
+    away, sunny = m._terrain_multiplier(feat)
+    assert sunny > away
+
+
+def test_terrain_multiplier_mirrors_exactly_across_the_equator():
+    m = ThermalModel()
+    rng = np.random.default_rng(0)
+    north = np.zeros((50, 21))
+    north[:, 0] = rng.uniform(1, 60, 50)
+    north[:, 2] = rng.uniform(0, 3000, 50)
+    north[:, 3] = rng.uniform(0, 40, 50)
+    north[:, 4] = rng.uniform(0, 360, 50)
+    south = north.copy()
+    south[:, 0] = -north[:, 0]
+    south[:, 4] = (180.0 - north[:, 4]) % 360.0
+    assert np.allclose(m._terrain_multiplier(north), m._terrain_multiplier(south))

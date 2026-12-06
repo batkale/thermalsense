@@ -1750,14 +1750,22 @@ class ThermalModel:
         Applied by both predict() and _physics_fallback().
 
         Feature columns (see feature_engineering.py):
-          2 = elevation (m)   3 = slope (deg)   4 = aspect (deg, 0=N clockwise)
+          0 = lat   2 = elevation (m)   3 = slope (deg)   4 = aspect (deg, 0=N clockwise)
         """
+        lat    = features[:, 0]
         elev   = features[:, 2]
         slope  = features[:, 3]
         aspect = features[:, 4]
 
-        # South-facing slopes (aspect ≈ 180°) heat faster → stronger thermals
-        south = 0.75 + 0.25 * np.cos(np.radians(aspect - 180))   # 0.5–1.0
+        # Slopes facing the equator heat faster → stronger thermals: south-facing
+        # (aspect ≈ 180°) in the northern hemisphere, north-facing (≈ 0°) in the
+        # southern.  Until 6 Dec 2026 this rewarded south-facing slopes
+        # everywhere: measured on the 6 Nov buffer's southern rows (Australia,
+        # South Africa; 491 units) the multiplier alone ranked lift at 0.469,
+        # below chance, against 0.561 facing the equator, and the served map
+        # at 0.503-0.509 against 0.558-0.575.  Northern rows are bit-identical.
+        facing = np.where(lat < 0, 0.0, 180.0)
+        south = 0.75 + 0.25 * np.cos(np.radians(aspect - facing))   # 0.5–1.0
 
         # Steeper slope → more orographic mixing, capped at 1.4×
         steep = np.clip(1.0 + slope / 45.0, 1.0, 1.4)

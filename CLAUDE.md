@@ -722,6 +722,24 @@ Breaking any of these has taken the app down or silently corrupted results befor
   on the archive's best-match weather and GFS is a different model, so live
   `/predict`, which reads best match, should lose less. Caveats: Sep–Nov only,
   and pooled AUC ranks only the hours and places aircraft flew.
+- **The served map was blind south of the equator until 6 Dec 2026.**
+  `_terrain_multiplier` rewarded south-facing slopes everywhere; in the
+  southern hemisphere the sun is to the north. On the 6 Nov buffer's
+  southern rows (6,895: Australia, South Africa, South America, 30 Oct–6 Nov,
+  late spring there; 491 units, by hour, seeds 0–2, against hires terrain)
+  the multiplier alone scored 0.469, below chance (0.561 facing the
+  equator; 0.549 in the north), and the served map 0.503 / 0.504 / 0.503
+  against 0.630–0.637 in the north. Facing the equator: 0.575 / 0.570 /
+  0.558, +0.066 / +0.066 / +0.055, every seed the same sign but every
+  interval spanning zero on 491 units (lower ends −0.022 to −0.034) — shipped
+  on the physics, not the interval. Northern rows are bit-identical, so the
+  gate, the ledger and every northern score are untouched. Mirroring the
+  model's own aspect and northness columns for southern rows adds +0.002 /
+  +0.002 / +0.005 more there and −0.004 to +0.002 in the north: not done,
+  because it would change what two columns mean and need a retrain. The
+  same rows were the first summer-like re-measure of the null columns:
+  clouds (47% coverage, Africa only) +0.003 to +0.008 by hour, flux −0.008 to
+  +0.001, every interval spanning zero — still nothing.
 - **Quality gate:** the challenger and the serving model are scored on identical
   rows from a *frozen, group-disjoint* benchmark (`evaluation/holdout.py`), and
   the challenger is **rejected only when the paired bootstrap CI
