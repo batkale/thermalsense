@@ -23,8 +23,8 @@ import argparse
 import numpy as np
 
 from config import BUFFER_PATH, DATA_DIR
-from evaluation.holdout import (decision_ids, earlystop_mask, group_ids,
-                                grouped_folds, split)
+from evaluation.holdout import (CONFIRM_DOY, confirmation_mask, decision_ids,
+                                earlystop_mask, group_ids, grouped_folds, split)
 from evaluation.metrics import CHANCE, bootstrap_ci, grouped_auc, paired_delta_ci
 from evaluation.regions import NAMES as REGION_NAMES, region_of
 from pipeline.feature_engineering import FEATURE_COUNT
@@ -443,6 +443,11 @@ def main() -> int:
                     help="keep rows above the thermal top + margin, which "
                          "production drops. Scores recorded before 20 Nov 2026 "
                          "were measured with them in.")
+    ap.add_argument("--confirm", action="store_true",
+                    help="score the confirmation slice (21-30 Nov) with models "
+                         "fitted on every other day. Once per decision, after "
+                         "development scoring has picked a change; every run is "
+                         "logged. Without it those days are dropped.")
     args = ap.parse_args()
     _register_cached_variants(args.hires, args.prior_db)
     variants = args.variant or ["base", "solar"]
@@ -482,7 +487,31 @@ def main() -> int:
                   f"positive (--no-thermal-top to keep them)")
             X, y = X[~above], y[~above]
 
-    if args.mode == "holdout":
+    conf = confirmation_mask(X)
+    if not args.confirm and conf.any():
+        print(f"confirm     {int(conf.sum())} rows from 21-30 Nov set aside, "
+              f"{int(y[conf].sum())} of them positive (--confirm scores them)")
+        X, y, conf = X[~conf], y[~conf], conf[~conf]
+    if args.confirm:
+        n_before = _log_confirmation(args, variants, len(y), int(conf.sum()))
+        print(f"confirm     {int(conf.sum())} rows on day {CONFIRM_DOY[0]}-{CONFIRM_DOY[1]} "
+              f"(21-30 Nov), scored by models fitted on the other {int((~conf).sum())}. "
+              f"Run {n_before + 1} on this slice"
+              + ("" if n_before == 0 else
+                 " -- every earlier run spent some of its independence"))
+        if not conf.any() or conf.all():
+            print("\nThe buffer has no rows on one side of the slice.")
+            return 2
+        Xd, yd = X[~conf], y[~conf]
+        es = earlystop_mask(group_ids(Xd))
+        Xe, ye = X[conf], y[conf]
+        ge = decision_ids(Xe) if args.by_hour else group_ids(Xe)
+        scored = {}
+        for name in variants:
+            tf = VARIANTS[name]
+            clf = _fit(tf(Xd[~es]), yd[~es], tf(Xd[es]), yd[es])
+            scored[name] = clf.predict_proba(tf(Xe))[:, 1]
+    elif args.mode == "holdout":
         (Xtr, ytr, _), (Xes, yes, _), (Xe, ye, ge) = split(X, y)
         print(f"split       train {len(ytr)} / earlystop {len(yes)} / "
               f"benchmark {len(ye)}  (group-disjoint, frozen)")
@@ -558,6 +587,26 @@ def main() -> int:
     if args.airports:
         _airfield_breakdown(Xe, ye, ge, served, args.airports, n_boot=args.boot)
     return 0
+
+
+CONFIRM_LOG = DATA_DIR / "confirmation_runs.jsonl"
+
+
+def _log_confirmation(args, variants, rows: int, confirm_rows: int) -> int:
+    """Append this run to the log and return how many came before it."""
+    import json
+    from datetime import datetime, timezone
+    before = 0
+    if CONFIRM_LOG.exists():
+        before = sum(1 for line in CONFIRM_LOG.read_text(encoding="utf-8").splitlines()
+                     if line.strip())
+    CONFIRM_LOG.parent.mkdir(parents=True, exist_ok=True)
+    with CONFIRM_LOG.open("a", encoding="utf-8") as f:
+        f.write(json.dumps({"at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                            "variants": variants, "buffer": str(args.buffer),
+                            "by_hour": bool(args.by_hour), "rows": rows,
+                            "confirm_rows": confirm_rows}) + "\n")
+    return before
 
 
 # Below this many mixed-label groups a regional score is reported as not

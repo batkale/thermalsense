@@ -559,21 +559,19 @@ def score_due(ledger_path, beacon_db_path, soaring_types, label_for,
 
 # --- Summarise ----------------------------------------------------------------
 def _concordance(pos: np.ndarray, neg: np.ndarray) -> tuple[float, int]:
-    """Pairs where a positive outranks a negative (ties half), and pair count."""
+    """Pairs where a positive outranks a negative (ties half), and pair count.
+
+    Mann-Whitney U from average ranks.  The ranks were averaged over ties in a
+    Python loop until 6 Dec 2026; at a month of forecasts the pooled interval
+    ran it 300 times over ~1M units and /verification/summary?days=7 or 30
+    never answered.  np.unique gives the same average ranks in one pass.
+    """
     if pos.size == 0 or neg.size == 0:
         return 0.0, 0
     allv = np.concatenate([pos, neg])
-    order = allv.argsort(kind="mergesort")
-    ranks = np.empty_like(order, dtype=float)
-    sv = allv[order]
-    # average ranks for ties
-    i = 0
-    while i < len(sv):
-        j = i
-        while j + 1 < len(sv) and sv[j + 1] == sv[i]:
-            j += 1
-        ranks[order[i:j + 1]] = (i + j) / 2.0 + 1
-        i = j + 1
+    _, inv, counts = np.unique(allv, return_inverse=True, return_counts=True)
+    start = np.cumsum(counts) - counts                 # 0-based first rank of each value
+    ranks = (start + (counts + 1) / 2.0)[inv]          # 1-based average rank
     r_pos = ranks[:pos.size].sum()
     u = r_pos - pos.size * (pos.size + 1) / 2.0
     return float(u), int(pos.size * neg.size)
@@ -593,6 +591,46 @@ def _ci(stat_fn, n_items: int, boot: int, rng) -> tuple[float | None, float | No
         v = stat_fn(idx)
         if v is not None:
             vals.append(v)
+    if len(vals) < boot // 2:
+        return None, None
+    return float(np.percentile(vals, 2.5)), float(np.percentile(vals, 97.5))
+
+
+def _pooled_auc_ci(per_fc: list, boot: int, rng) -> tuple[float | None, float | None]:
+    """
+    Bootstrap interval of the pooled AUC, resampling whole forecasts.
+
+    The same resamples as _ci(lambda idx: _auc(stack of per_fc[idx]), ...) and
+    the same statistic, without re-stacking and re-sorting every unit each
+    time: a resample that draws forecast f k times is that forecast's units at
+    weight k, and a weighted Mann-Whitney over values sorted once is the AUC
+    of the stacked copy (ties half).  The draws come from the same rng calls,
+    so the interval is the one the stacking version gave.
+    """
+    n_fc = len(per_fc)
+    if n_fc < 2:
+        return None, None
+    from scipy.sparse import csr_matrix
+    lengths = np.array([len(a) for a in per_fc])
+    allu = np.vstack(per_fc)
+    labels = allu[:, 0]
+    fc_of = np.repeat(np.arange(n_fc), lengths)
+    uniq, inv = np.unique(allu[:, 1], return_inverse=True)
+    # Units per (forecast, distinct value), positives and negatives apart, so a
+    # resample's weighted counts per value are one sparse product with the
+    # number of times each forecast was drawn.
+    shape = (len(uniq), n_fc)
+    P = csr_matrix((labels, (inv, fc_of)), shape=shape)
+    N = csr_matrix((1.0 - labels, (inv, fc_of)), shape=shape)
+    vals = []
+    for _ in range(boot):
+        idx = rng.integers(0, n_fc, n_fc)
+        w = np.bincount(idx, minlength=n_fc).astype(float)
+        pw, nw = P @ w, N @ w
+        n = pw.sum() * nw.sum()
+        if n:
+            below = np.cumsum(nw) - nw
+            vals.append(float(((pw * below).sum() + 0.5 * (pw * nw).sum()) / n))
     if len(vals) < boot // 2:
         return None, None
     return float(np.percentile(vals, 2.5)), float(np.percentile(vals, 97.5))
@@ -648,11 +686,12 @@ def horizon_summary(ledger_path, days: float = 30, boot: int = 1000,
                "units_neg": sum(m["n_neg"] for m in judged),
                "forecasts_with_units": len(judged)}
 
-        # within-forecast concordance per ranker
+        # within-forecast concordance per ranker; each forecast's units become
+        # an array once, not once per ranker
+        unit_arrays = [np.array([x[:5] for x in m["units"]], dtype=float) for m in judged]
         for name, col in _RANKERS.items():
             per = []
-            for m in judged:
-                u = np.array([x[:5] for x in m["units"]], dtype=float)
+            for u in unit_arrays:
                 c, n = _concordance(u[u[:, 0] == 1, col], u[u[:, 0] == 0, col])
                 if n:
                     per.append((c, n))
@@ -681,16 +720,13 @@ def horizon_summary(ledger_path, days: float = 30, boot: int = 1000,
             row["hit_rate"] = None
 
         # pooled across forecasts (where + whether), Brier, base rate
-        per_fc = [np.array([x[:2] for x in m["units"]], dtype=float) for m in judged]
+        per_fc = [u[:, :2] for u in unit_arrays]
         if per_fc:
             allu = np.vstack(per_fc)
             labels, probs = allu[:, 0].astype(int), allu[:, 1]
             auc = _auc(labels, probs)
 
-            def pooled(idx):
-                sel = np.vstack([per_fc[k] for k in idx])
-                return _auc(sel[:, 0].astype(int), sel[:, 1])
-            lo, hi = _ci(pooled, len(per_fc), min(boot, 300), rng)
+            lo, hi = _pooled_auc_ci(per_fc, min(boot, 300), rng)
             row["pooled_served"] = None if auc is None else {
                 "value": round(auc, 3),
                 "lo": None if lo is None else round(lo, 3),

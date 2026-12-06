@@ -312,6 +312,17 @@ PRIORITY_SEED_LIMIT = int(os.getenv("PRIORITY_SEED_LIMIT", "2000"))
 PRIORITY_CATCHUP_DAYS = float(os.getenv("PRIORITY_CATCHUP_DAYS", "60"))
 PRIORITY_CATCHUP_MARKER = DATA_DIR / "data" / "priority_catchup.json"
 
+# IGC flight logs (data/igc.py): the Turkish training data OGN cannot give.
+# Copy .igc files into IGC_DIR on the data volume; the nightly seed imports up
+# to IGC_FILES_PER_RUN new ones after its own run, and POST /igc/import does
+# the same on demand.  A batch, not everything at once, for the reason
+# SEED_TIME_BUDGET_S exists: one log thinned to a row a minute is ~100-200
+# rows, and the seed's 2,000 rows already take ~20 of its 30 minutes.
+IGC_DIR            = DATA_DIR / "data" / "igc"
+IGC_FILES_PER_RUN  = int(os.getenv("IGC_FILES_PER_RUN", "10"))
+IGC_SAMPLE_EVERY_S = float(os.getenv("IGC_SAMPLE_EVERY_S", "60"))
+IGC_TIME_BUDGET_S  = float(os.getenv("IGC_TIME_BUDGET_S", "900"))
+
 # Wall-clock ceiling for one seed run.  The live sampler has had
 # SAMPLE_TIME_BUDGET_S since the quota work; the seed had no deadline at all,
 # which is the asymmetry that took the box down on 18 Sep 2026 — it stopped only
@@ -368,8 +379,15 @@ LEDGER_ISSUE_EVERY_MIN = int(os.getenv("LEDGER_ISSUE_EVERY_MIN", "15"))
 # 6 hours, and a horizon the ledger never issued cannot be reported later.
 # One more compute_prediction per site per issue; its meteo hour is cached per
 # 0.1-degree cell like the others, and LEDGER_METEO_CEILING still applies.
+# 1440 added 3 Dec 2026: "where should I fly tomorrow" is the question a user
+# plans by, and evaluation/day_ahead.py measured it only in hindsight.  The
+# cache key holds the horizon and empties every UTC hour, so a horizon costs
+# one request per site per hour whatever the traffic: 7 x 24 x 1.3 = 218.4
+# billed calls a day (measured through fetch_meteo_features with a counting
+# stand-in), against ~6,100 used on the node that day.  24 h is the furthest
+# the two-day request reaches; the target hour was checked at every hour.
 LEDGER_HORIZONS_MIN = [int(h) for h in
-                       os.getenv("LEDGER_HORIZONS_MIN", "15,30,60,120,180,360").split(",") if h.strip()]
+                       os.getenv("LEDGER_HORIZONS_MIN", "15,30,60,120,180,360,1440").split(",") if h.strip()]
 # Sites forecast every issue regardless of traffic: "name:lat:lon;...".
 # Inonu is approximate, and the point of listing it is the Turkiye record even
 # while its traffic is thin — an unverifiable forecast is still an honest one.

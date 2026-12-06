@@ -461,6 +461,7 @@ class ThermalModel:
         # in three days" has one answer that should be on screen.
         self.last_fit: dict | None = None
         self.last_seed: dict | None = None
+        self.last_igc_import: dict | None = None
         self._summary_cache: tuple[int, dict] | None = None
         # Set when load() widened an old buffer: its rows carry NaN where the
         # full-resolution terrain columns go until _backfill_hires reads them.
@@ -1275,17 +1276,9 @@ class ThermalModel:
         rather than appends.  Use it when samples were captured under a feature
         pipeline that has since been corrected and are no longer comparable.
         """
-        from collections import defaultdict
         from datetime import datetime, timezone, timedelta
         import sqlite3
-        from data.meteo_client import (fetch_meteo_historical, fetch_meteo_historical_range,
-                                       flush_historical_cache, historical_cached,
-                                       plan_historical_ranges, thermal_top_agl)
-        from data.terrain_client import fetch_elevation_grid, fetch_hires_grid, snap_grid_centre
         from data.ogn_client import SOARING_AC_TYPES
-        from pipeline.feature_engineering import (build_feature_matrix, cyclic,
-                                                  COL_ALT_AGL, COL_HOUR_SIN,
-                                                  COL_HOUR_COS)
 
         from config import DB_PATH as db_path, BEACON_RETENTION_DAYS
         if not db_path.exists():
@@ -1451,6 +1444,41 @@ class ThermalModel:
         if not rows:
             return {"rows_scanned": 0, "added": 0, "buffer_total": len(self._buffer_X)}
 
+        counts = await self._rows_to_buffer(rows)
+        result = {
+            "rows_scanned":     len(rows),
+            **counts,
+            "priority_rows":           priority_rows,
+            "priority_only":           priority_only,
+            "buffer_total":     len(self._buffer_X),
+        }
+        log.info(f"[seed] complete: {result}")
+        return result
+
+    async def _rows_to_buffer(self, rows: list,
+                              time_budget_s: float | None = None) -> dict:
+        """
+        Turn labelable observations into buffer rows: the half of the seed
+        that does not care where the rows came from.
+
+        `rows` are (iso_ts, lat, lon, alt_amsl, vario, circling) tuples, the
+        shape the beacon DB and the archive both return.  The seed feeds it
+        beacons; the IGC import (data/igc.py) feeds it flight-log fixes, so
+        both get the same weather buckets, strict fetches, solar floor, AGL
+        floor, thermal-top ceiling and _label_for.  Saves the buffer when
+        anything was added and returns the counters.
+        """
+        from collections import defaultdict
+        from datetime import datetime
+        from data.meteo_client import (fetch_meteo_historical, fetch_meteo_historical_range,
+                                       flush_historical_cache, historical_cached,
+                                       plan_historical_ranges, thermal_top_agl)
+        from data.terrain_client import fetch_elevation_grid, fetch_hires_grid, snap_grid_centre
+        from pipeline.feature_engineering import (build_feature_matrix, cyclic,
+                                                  COL_ALT_AGL, COL_HOUR_SIN,
+                                                  COL_HOUR_COS)
+        if time_budget_s is None:
+            time_budget_s = SEED_TIME_BUDGET_S
         # Snap lat/lon to the nearest 0.5° grid for meteo bucketing
         def _snap(v: float) -> float:
             return round(round(v * 2) / 2, 1)
@@ -1477,7 +1505,7 @@ class ThermalModel:
         # not bound what it costs the machine, and on 18 Sep 2026 that was the
         # difference between a long night and 36 h of thrash — 1,430 buckets
         # never came near 6,000 calls, so nothing ever stopped the run.
-        deadline = time.monotonic() + SEED_TIME_BUDGET_S
+        deadline = time.monotonic() + time_budget_s
 
         def _over_meteo_budget() -> bool:
             # One Open-Meteo allowance covers this job and the live sampler, and
@@ -1518,7 +1546,7 @@ class ThermalModel:
         for (lat_b, lon_b, date_str, hour), beacons in buckets.items():
             if time.monotonic() >= deadline:
                 time_stopped = True
-                log.warning(f"[seed] stopping at the {SEED_TIME_BUDGET_S:.0f}s time budget — "
+                log.warning(f"[seed] stopping at the {time_budget_s:.0f}s time budget — "
                             f"{len(buckets) - done_buckets} buckets left for next time")
                 break
             dt_b = datetime.fromisoformat(f"{date_str}T{hour:02d}:00:00+00:00")
@@ -1667,9 +1695,7 @@ class ThermalModel:
 
         if added > 0:
             self._save_buffer()
-
-        result = {
-            "rows_scanned":     len(rows),
+        return {
             "meteo_buckets":    len(buckets),
             "added":                added,
             "errors":               errors,
@@ -1684,13 +1710,8 @@ class ThermalModel:
             "stopped_at_time_budget":  time_stopped,
             "meteo_range_requests":    range_requests,
             "meteo_hours_prefetched":  prefetched,
-            "priority_rows":           priority_rows,
             "priority_added":          priority_added,
-            "priority_only":           priority_only,
-            "buffer_total":     len(self._buffer_X),
         }
-        log.info(f"[seed] complete: {result}")
-        return result
 
     def predict(self, features: np.ndarray) -> tuple[list[float], list[float]]:
         # Terrain columns (0-4) are never perturbed by the MC noise below, so the
@@ -1729,14 +1750,22 @@ class ThermalModel:
         Applied by both predict() and _physics_fallback().
 
         Feature columns (see feature_engineering.py):
-          2 = elevation (m)   3 = slope (deg)   4 = aspect (deg, 0=N clockwise)
+          0 = lat   2 = elevation (m)   3 = slope (deg)   4 = aspect (deg, 0=N clockwise)
         """
+        lat    = features[:, 0]
         elev   = features[:, 2]
         slope  = features[:, 3]
         aspect = features[:, 4]
 
-        # South-facing slopes (aspect ≈ 180°) heat faster → stronger thermals
-        south = 0.75 + 0.25 * np.cos(np.radians(aspect - 180))   # 0.5–1.0
+        # Slopes facing the equator heat faster → stronger thermals: south-facing
+        # (aspect ≈ 180°) in the northern hemisphere, north-facing (≈ 0°) in the
+        # southern.  Until 6 Dec 2026 this rewarded south-facing slopes
+        # everywhere: measured on the 6 Nov buffer's southern rows (Australia,
+        # South Africa; 491 units) the multiplier alone ranked lift at 0.469,
+        # below chance, against 0.561 facing the equator, and the served map
+        # at 0.503-0.509 against 0.558-0.575.  Northern rows are bit-identical.
+        facing = np.where(lat < 0, 0.0, 180.0)
+        south = 0.75 + 0.25 * np.cos(np.radians(aspect - facing))   # 0.5–1.0
 
         # Steeper slope → more orographic mixing, capped at 1.4×
         steep = np.clip(1.0 + slope / 45.0, 1.0, 1.4)

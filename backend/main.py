@@ -7,7 +7,7 @@ from typing import Annotated
 import secrets
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
-import asyncio, json, logging
+import asyncio, json, logging, time
 import numpy as np
 from datetime import datetime, timezone, timedelta
 from data.ogn_client      import fetch_ogn_gliders, start_ogn_stream, fetch_glider_track, drain_beacon_buffers, beacon_cursor, is_thermal_evidence, flush_beacons, purge_old_beacons
@@ -485,6 +485,10 @@ async def training_status():
         # The one-time Türkiye catch-up (PRIORITY_CATCHUP_DAYS): pending, or
         # what it found and added.  last_seed is overwritten by the next run.
         "priority_catchup": await section(_priority_catchup_status),
+        # Flight logs (data/igc.py): files waiting in IGC_DIR, files and rows
+        # imported so far, and the last batch.  Counts only -- a file name
+        # can carry a pilot's name.
+        "igc": {**(await section(_igc_status)), "last_import": model.last_igc_import},
         "archive": await section(
             lambda: archive.stats(ARCHIVE_DIR) if archive.available()
             else {"error": "pyarrow not installed"}),
@@ -1023,10 +1027,33 @@ def _cluster_circling(gliders: list[dict], radius: float = 0.012) -> list[dict]:
     return clusters
 
 
+# The scorecard bootstraps every scored forecast in the window, and the ledger
+# only changes when the scoring job runs (every 15 min).  A public endpoint
+# that recomputes a month of forecasts per request would hand anyone a way to
+# keep both cores busy, so answers are kept for VERIFICATION_CACHE_S and one
+# computation runs at a time; a second request for the same window waits for
+# the first instead of starting its own.
+VERIFICATION_CACHE_S = 600
+_verification_cache: dict[float, tuple[float, dict]] = {}
+_verification_lock = asyncio.Lock()
+
+
 @app.get("/verification/summary")
 async def verification_summary(days: Annotated[float, Query(gt=0, le=365)] = 30):
     """Per-horizon scorecard of recorded forecasts against what gliders did."""
-    return await asyncio.to_thread(ledger.horizon_summary, LEDGER_DB_PATH, days)
+    key = round(days, 3)
+    hit = _verification_cache.get(key)
+    if hit and time.monotonic() - hit[0] < VERIFICATION_CACHE_S:
+        return hit[1]
+    async with _verification_lock:
+        hit = _verification_cache.get(key)
+        if hit and time.monotonic() - hit[0] < VERIFICATION_CACHE_S:
+            return hit[1]
+        out = await asyncio.to_thread(ledger.horizon_summary, LEDGER_DB_PATH, days)
+        if len(_verification_cache) > 16:
+            _verification_cache.clear()
+        _verification_cache[key] = (time.monotonic(), out)
+        return out
 
 
 @app.get("/verification/examples")
@@ -1217,6 +1244,12 @@ async def _seed_job(days_back: float | None, limit: int, reset: bool = False,
         return result
 
 
+def _igc_status() -> dict:
+    import config as _cfg
+    from data import igc
+    return igc.status(_cfg.IGC_DIR)
+
+
 def _priority_catchup_status() -> dict:
     """The one-time Türkiye catch-up: not yet run, or what it did."""
     import config as _cfg
@@ -1272,6 +1305,54 @@ async def _nightly_seed_job() -> None:
     caught_up = await _priority_catchup_once()
     await _seed_job(days_back=1, limit=NIGHTLY_SEED_LIMIT, reset=False,
                     include_priority=not caught_up)
+    # Flight logs copied in since last night, by themselves: nobody has to
+    # send an admin POST for them to reach the model (see the catch-up above).
+    await _igc_import_job()
+
+
+async def _igc_import_job() -> dict | None:
+    """
+    Import the next batch of IGC logs from config.IGC_DIR and fit on them.
+
+    Returns what it did, or None when there was nothing to import or the
+    run raised.  Holds the training lock, so it never overlaps a seed or a
+    retrain.
+    """
+    import config as _cfg
+    from data import igc
+    if not await asyncio.to_thread(igc.pending, _cfg.IGC_DIR):
+        return None
+    async with _training_lock:
+        try:
+            result = await igc.import_pending(
+                model, _cfg.IGC_DIR, _cfg.IGC_FILES_PER_RUN,
+                every_s=_cfg.IGC_SAMPLE_EVERY_S, time_budget_s=_cfg.IGC_TIME_BUDGET_S)
+        except Exception as exc:
+            log.error(f"[igc] import failed: {exc}")
+            return None
+        model.last_igc_import = {
+            "at": datetime.now(timezone.utc).isoformat(timespec="seconds"), **result}
+        log.info(f"[igc] {result}")
+        if result.get("added", 0) > 0:
+            try:
+                await model.retrain()
+            except Exception as exc:
+                log.error(f"[igc] post-import retrain failed: {exc}")
+        return result
+
+
+@app.post("/igc/import", dependencies=[Depends(_require_admin)])
+async def igc_import(background_tasks: BackgroundTasks):
+    """
+    Import the next batch of IGC flight logs copied into config.IGC_DIR.
+
+    The nightly seed does this by itself; this is for not waiting until
+    02:00.  Progress and the result are in /training/status under `igc`.
+    """
+    if _training_lock.locked():
+        return {"status": "already_running"}
+    background_tasks.add_task(_igc_import_job)
+    return {"status": "started"}
 
 
 @app.post("/seed", dependencies=[Depends(_require_admin)])

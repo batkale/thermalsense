@@ -85,6 +85,7 @@ local `cache/terrain-copernicus/points.json` held 200 entries, all
 | [backend/data/cog.py](backend/data/cog.py) | Minimal COG parsing shared by land cover and elevation: little-endian tiled DEFLATE, integer and float samples, horizontal and floating-point predictors |
 | [backend/data/landcover_client.py](backend/data/landcover_client.py) | ESA WorldCover 10 m via COG range reads. Off by default (`ENABLE_LANDCOVER`) |
 | [backend/data/circling_prior.py](backend/data/circling_prior.py) | Lagged per-cell climb rate from own beacon history. `update_index()` accumulates hourly and is wired into the scheduler; the *feature* is still evaluation-only |
+| [backend/data/igc.py](backend/data/igc.py), [backend/data/movebank.py](backend/data/movebank.py) | IGC flight logs and Movebank bird tracks → the seed's (ts, lat, lon, alt, vario, circling) rows: parser, turn rate and vario over a 20 s window, one row a minute, import ledger by content hash. See "IGC flight logs" |
 | [backend/data/archive.py](backend/data/archive.py) | Cold beacon archive: completed days as date-partitioned Parquet, kept forever. `purge_old_beacons` will not delete a day this has not written |
 | [backend/evaluation/](backend/evaluation/) | Frozen group-disjoint split, grouped AUC, bootstrap CIs, offline A/B harness. `--by-hour` scores within (day, cell, hour) — the unit one heatmap ranks over — while still cutting folds on the coarse key |
 | [backend/scripts/seed_historical.py](backend/scripts/seed_historical.py) | **Legacy, refuses to run without `--legacy`.** Not what `POST /seed` calls — that is `ThermalModel.seed_from_history`. Its rows have `alt_agl = 0`, v1 labels and a smaller meteo set, so the app sets them aside |
@@ -331,6 +332,46 @@ Breaking any of these has taken the app down or silently corrupted results befor
   positives first, Turkish or not. More data needs OGN receivers (İnönü,
   Babadağ) or flight logs by agreement (THK İnönü, ypforum, XContest,
   thermal.kk7.ch). The to-do list tracks both.
+- **IGC flight logs go through the seed's own pipeline** (since 3 Dec 2026,
+  `data/igc.py`). Copy `.igc` files into `config.IGC_DIR` (`/data/data/igc/`
+  on the VM). The nightly seed then imports up to `IGC_FILES_PER_RUN` (10)
+  new ones after its own run, and `POST /igc/import` does the same on demand.
+  The seed's bucket loop is now `ThermalModel._rows_to_buffer`, so a log row
+  gets exactly what a beacon gets: strict historical weather, the solar
+  floor, the AGL floor, the thermal-top ceiling and `_label_for`.
+  - **What a log lacks is derived over a 20 s window**, about one circle.
+    *circling* is the net ground-track turn rate above 8°/s, OGN's threshold
+    on `rot`. *vario* comes from pressure altitude (GNSS if absent).
+    *Altitude* is GNSS, because pressure altitude is ISA and can be 100 m off.
+  - **The window never bridges a gap.** A log sparser than one fix per 10 s
+    gives no rows.
+  - **Rows are thinned to one per minute per flight** (`IGC_SAMPLE_EVERY_S`).
+    Every fix of a 3 h log would be 10,000 near-copies of one aircraft.
+  - **Tows and motor climbs need no rule:** they are straight and climbing,
+    the band `_label_for` discards. A fix whose window holds an ENL/MOP
+    reading ≥ 500 is dropped, so a motor glider circling under power, or just
+    after shutdown, is never a positive.
+  - **A log is known by its content hash** (`imported.json` in the folder).
+    It is marked once a run has taken its rows, whatever the outcome, like
+    the catch-up marker. Delete its entry to import it again.
+    `/training/status` → `igc` shows counts only, because file names can
+    carry a pilot's name. The header is never read past the date.
+  - **XContest is not a source for this.** Its robots.txt disallows
+    `ClaudeBot` entirely and every crawler from `/track.php` (the IGC
+    download) and the flight search. Logs come from pilots themselves or by
+    agreement.
+  - **Tested on synthetic logs only so far.** The first real Turkish log is
+    the check that matters: compare its rows against the track in a viewer.
+  - **GPS-tracked soaring birds take the same path** (`data/movebank.py`).
+    Drop a Movebank CSV export into `IGC_DIR` beside the logs. Each animal's
+    fixes are split at pauses over 60 s, then go through `igc.derive`: a
+    circling, climbing stork is a positive, a straight, sinking one a true
+    absence. Only burst-mode tags count: the window needs 10 s of track, so
+    a tag that fixes every 5-15 min gives 0 rows rather than a guessed turn
+    rate. Every Movebank study has its own licence, often the owner's
+    permission, so read it before downloading. Altitude is taken from
+    height-above-msl, then height-above-ellipsoid (+30-40 m geoid offset
+    over Türkiye), then height-raw.
 - **The seed buys weather by the fortnight, not by the hour** (since 20 Nov
   2026). Open-Meteo bills a request up to 14 days long the same as one day, and
   `fetch_meteo_historical` asks for a whole day to keep one hour. So before its
@@ -660,6 +701,96 @@ Breaking any of these has taken the app down or silently corrupted results befor
   (forward minus CV −0.004 to −0.008, one clear). The newer model has also seen
   the seven days nearest D, so a gain could not separate quantity from recency.
   Re-run as the buffer grows; `models/score_history.py` answers it forward.
+- **A day-before forecast costs almost nothing, measured 3 Dec 2026**
+  (`evaluation/day_ahead.py`; 6 Nov buffer plus hires terrain, 30 columns,
+  36 scorable days, 40,076 rows, seeds 0–2). Every other score hands the model
+  the weather that happened, `learning_curve` included. Here each day D is
+  scored by the production fit on the days before D only, with the ten meteo
+  columns swapped for GFS issued 00 UTC on D − 1 (24–47 h ahead, Open-Meteo
+  single-runs API, 3,978 requests, none failed) and the night guard applied to
+  that forecast. Pooled AUC, every row of every day as one ranking (the
+  ledger's "is there lift at all"): actual weather 0.685 / 0.685 / 0.698,
+  day-before forecast 0.671 / 0.680 / 0.684, deltas −0.014 / −0.005 / −0.014,
+  two intervals below zero. Yesterday's weather at the same hour
+  (persistence: "use 28 May for 29 May") −0.036 / −0.032 / −0.040, every
+  interval below zero, and it zeroes 5.6% of climbs as dark. Terrain alone
+  0.453. By hour (inside one map) the forecast changes nothing (+0.003 to
+  +0.010). **The loss is the weather model, not the lead time:** where the
+  same-day GFS run was also read (20,048 rows), same-day GFS loses as much as
+  the day-before one (−0.019 / −0.009 / −0.020 against −0.018 / −0.005 /
+  −0.017), and one day of lead is +0.000 ± 0.008 by day. The model is trained
+  on the archive's best-match weather and GFS is a different model, so live
+  `/predict`, which reads best match, should lose less. Caveats: Sep–Nov only,
+  and pooled AUC ranks only the hours and places aircraft flew.
+- **The served map was blind south of the equator until 6 Dec 2026.**
+  `_terrain_multiplier` rewarded south-facing slopes everywhere; in the
+  southern hemisphere the sun is to the north. On the 6 Nov buffer's
+  southern rows (6,895: Australia, South Africa, South America, 30 Oct–6 Nov,
+  late spring there; 491 units, by hour, seeds 0–2, against hires terrain)
+  the multiplier alone scored 0.469, below chance (0.561 facing the
+  equator; 0.549 in the north), and the served map 0.503 / 0.504 / 0.503
+  against 0.630–0.637 in the north. Facing the equator: 0.575 / 0.570 /
+  0.558, +0.066 / +0.066 / +0.055, every seed the same sign but every
+  interval spanning zero on 491 units (lower ends −0.022 to −0.034) — shipped
+  on the physics, not the interval. Northern rows are bit-identical, so the
+  gate, the ledger and every northern score are untouched. Mirroring the
+  model's own aspect and northness columns for southern rows adds +0.002 /
+  +0.002 / +0.005 more there and −0.004 to +0.002 in the north: not done,
+  because it would change what two columns mean and need a retrain. The
+  same rows were the first summer-like re-measure of the null columns:
+  clouds (47% coverage, Africa only) +0.003 to +0.008 by hour, flux −0.008 to
+  +0.001, every interval spanning zero — still nothing.
+- **Hyperparameters, ensembles and the thermal-top ratio are not worth their
+  CPU, measured 6 Dec 2026** (6 Nov buffer with hires terrain, 43,018 rows,
+  1,909 units by hour, 1,164 by day, seeds 0–2, each paired against the
+  production fit × the equator-facing multiplier). By hour: shallower trees
+  (depth 4, lr 0.05, min_child_weight 10, lambda 5) +0.004 / +0.006 /
+  +0.003; deeper (depth 6, lr 0.03, colsample 0.7) +0.003 / +0.007 /
+  +0.001; three production fits averaged +0.003 / +0.005 / +0.001; height
+  over the thermal top as two extra columns +0.002 / +0.003 / −0.004. One
+  seed of each of the first three clears zero, none by day. The cost is the
+  serving path: production early-stops at 46–73 trees, the shallow fit at
+  157–286 and the deep one at 151–238, so the 50-pass prediction over a
+  40,401-cell grid (2M rows, two threads) goes from 0.46–0.68 s to
+  1.27–2.02 s and 1.60–2.33 s; the ensemble triples it by construction.
+  On two cores where prediction is the bottleneck, +0.004 does not pay for
+  that. If it is ever wanted, buy the time back from `_MC_SAMPLES` first.
+  **The terrain multiplier stays:** the model alone scores −0.001 / −0.014
+  / −0.012 against it.
+- **21–30 November is the confirmation slice, agreed 6 Dec 2026**
+  (`holdout.CONFIRM_DOY`, `confirmation_mask`). Dozens of ideas have been
+  scored on the same buffer, and the best of many noisy deltas looks like a
+  win even when nothing works. So `evaluate.py`, `learning_curve.py` and
+  `day_ahead.py` drop those days (`evaluate.py` says how many), and
+  `evaluate.py --confirm` scores only them, with a model fitted on every other
+  day. Run it once per decision, after development has picked the change:
+  each run is appended to `DATA_DIR/confirmation_runs.jsonl` and the output
+  says which run on the slice it is. The live model and the gate still train
+  and score on those days; the slice binds offline decisions only. Day of
+  year, because the year is not recoverable: in a leap year it is 20–29 Nov,
+  and later Novembers join it. Every buffer measured before this ends on
+  6 Nov, so no score recorded above changes. The older one-off harnesses
+  (`lst`, `energy_budget`, `drift_terrain`, `thermal_blocks`, ...) do not
+  drop it; route a new measurement through the three that do.
+- **The NWP heat flux knows how thermic a day is, but the weather columns
+  already know it, measured 6 Dec 2026** (`evaluation/strength.py`; 6 Nov
+  buffer, 38,943 rows with flux, 39 days, folds and bootstrap by day,
+  seeds 0–2). The buffer holds labels, not climb rates, so strength is
+  proxied per (day, cell, hour) unit: the share of labelled aircraft
+  climbing-circling (364 units with ≥ 20 rows, median 9.7%) and the p90
+  height of the climbs (258 units with ≥ 5, median 1,003 m AGL). Alone,
+  sensible heat flux is the best single predictor of the share (Spearman
+  +0.48, its 3 h mean +0.48; boundary layer +0.45, radiation +0.44); for
+  height the thermal top leads (+0.81; flux +0.54–0.62). Added to a model of
+  production's weather, time and place columns: share +0.001 / +0.014 /
+  −0.007, height +0.017 / +0.008 / +0.002, row-level pooled AUC +0.003 /
+  +0.005 / +0.003 (every interval touching zero). That weather model alone
+  scores 0.73–0.75 pooled — weather answers "is there lift" far better than
+  terrain answers "where" (0.61) — so the flux is redundant there, not
+  useless. Oct–Nov only, and only days someone flew: a day nobody flew
+  because it was dead never enters the buffer, so the "whether" half is
+  measured on flying days only. Raw climb rates sit in the VM's archive;
+  re-measure on them and on a summer buffer.
 - **Quality gate:** the challenger and the serving model are scored on identical
   rows from a *frozen, group-disjoint* benchmark (`evaluation/holdout.py`), and
   the challenger is **rejected only when the paired bootstrap CI
@@ -708,6 +839,63 @@ Breaking any of these has taken the app down or silently corrupted results befor
   weather is default values, so trust the terrain ranking, not the percentages.
   The weather bar's figures themselves are not marked.
 
+## Sources for a world thermal model (surveyed 3 Dec 2026)
+
+The aim is worldwide thermal prediction, with Türkiye first among the regions
+it must cover. Its uses (UAVs, agriculture, birds) come after that. Every
+source below is a candidate until the offline harness and the ledger say
+otherwise. Nothing joins the live model without a paired delta clear of zero
+over seeds 0-2: the gate only rejects a reliably worse model (see "Quality
+gate"), so an untested column would be accepted.
+
+**Where each source stands:**
+
+| Source | What it adds | Status |
+|---|---|---|
+| Surface energy fluxes (Open-Meteo: sensible and latent heat, soil moisture, VPD) | The buoyancy source itself. None of it is in `HOURLY_VARS` | Measured null 3 Dec 2026 (`evaluation/surface_flux.py`, 6 Nov buffer, 2,009 units). On top of hires: −0.001 / −0.005 / −0.007 by hour, seed 2 below zero; by day +0.002 / −0.006 / −0.007. Alone by day the columns do rank (`lhf` 0.580, `shf` 0.577, soil moisture 0.567, evaporative fraction 0.435, i.e. drier → more lift), but the model already carries that through radiation, hour and soil temperature. 3,170 Open-Meteo requests, none failed |
+| Meteosat cloud mask (`msg_fes:clm`, 15 min since Sep 2020) | Shade and cumulus over the cell | Measured null 3 Dec 2026: on top of hires +0.003 / +0.001 / −0.006 (seed 2 below zero). Branch `claude/cloud-shadow`, held for a week of observation |
+| IGC logs (pilots, by agreement) | Turkish labels at 1 s | Importer shipped (`data/igc.py`, `POST /igc/import`, nightly after the seed); waiting for logs |
+| Movebank bird tracks (storks, raptors) | Turkish labels on the Bosphorus and Belen corridors | Shipped with it (`data/movebank.py`). Burst-mode studies only; per-study licence; needs a Movebank account |
+| thermal.kk7.ch hotspots | Where pilots have climbed, from IGC alone, incl. Türkiye | `evaluation/kk7.py`, evaluation only — see the licence note below |
+| ECOSTRESS LST, 70 m, 2018-, 52°N-52°S | Surface temperature at a resolution that can see inside a map; MODIS/MTG failed at 1-4 km | Not started: needs a free NASA Earthdata account. ISS orbit, so overpass times vary and coverage is sparse |
+| Copernicus Sentinel-1 soil moisture, 1 km, daily, 2015- | Measured wetness instead of the NWP model's | Not started: check that the "Europe" product covers Türkiye; download terms need an account |
+| ICON-D2 (DWD, 2.2 km) | Sensible heat flux and mixed-layer depth at 2 km | Germany and its neighbours only. Open data keeps recent runs, not an archive. Open-Meteo already serves it there |
+| ENRAM / vol2bird weather-radar bird profiles | Migration intensity aloft, for the bird product | Product side, not a thermal label: radar cannot tell birds from insects |
+| Mode-S EHS (EMADDC) | Wind and temperature aloft, the missing input for drift | Not open: served to weather services |
+| E-PROFILE ceilometers | Mixing-layer height | Non-commercial licence; a mixing-height product unconfirmed |
+| PALM LES | A thermal-resolving run for one site (the pitch's simulation estimate) | A project of its own, on a GPU node. Check the licence on its GitLab before use |
+| NVIDIA CorrDiff | AI downscaling to 2-3 km | US model cleared for commercial use; the European checkpoint (ERA5 → COSMO 2.2 km) does not reach Türkiye |
+| Destination Earth | The EU's digital twin of the Earth, phase 3 to June 2028 | Commercial terms not found; ask on platform.destine.eu |
+
+**thermal.kk7.ch: the licence note.** We may train on it for now; that is
+the owners' decision. Before any commercial use, both points below must be
+settled:
+
+- **Licence.** CC BY-NC-SA 4.0. The site's text says the maps "must not be
+  used in commercial applications (paid apps, apps with paid features or
+  ads, commercial services)" without the author's licence. ShareAlike makes
+  anything adapted from it carry the same terms, and a model trained on its
+  columns is an adaptation. So ThermalSense cannot serve or sell anything
+  built on kk7 until M. von Känel licenses it. Ask him before the pilot
+  project, not after.
+- **No automated fetching.** Its robots.txt disallows ClaudeBot,
+  anthropic-ai and Claude-Web from the whole site, and every crawler from
+  `/api/`, where the KML, hotspots and tiles live. `evaluation/kk7.py`
+  fetches nothing (a test pins that). It reads the KML a person downloads
+  with the site's own "Download Hotspots" button.
+
+**A hotspot cannot be a training row.** It has no time and no weather.
+`kk7.py` makes it a per-place column instead, like the 3D blocks, scored
+against hires terrain. To run it, download hotspot KMLs over the buffer's
+regions, then:
+
+    python -m evaluation.kk7 compute --buffer B --kml a.kml --kml b.kml --out kk7.npz
+    python -m evaluation.kk7 score --buffer B --hires hires_under.npz --kk7 kk7.npz
+
+**What needs a person, not code:** a NASA Earthdata account (ECOSTRESS), a
+Movebank account plus each study's permission, kk7 KML downloads by hand,
+and the author's licence before kk7 goes anywhere commercial.
+
 ## API
 
 | Endpoint | Notes |
@@ -724,6 +912,7 @@ Breaking any of these has taken the app down or silently corrupted results befor
 | `GET /healthz` | `{status, model_loaded}` |
 | `POST /train` | Admin. Background retrain |
 | `POST /seed?days_back=&limit=&reset=&priority_only=` | Admin. Rebuild the buffer from beacon history. Türkiye's rows always go first; `priority_only=true` takes those alone (see "Türkiye first") |
+| `POST /igc/import` | Admin. Import the next batch of `.igc` files from `IGC_DIR` and fit; the nightly seed does it by itself (see "IGC flight logs") |
 | `GET /verification/summary?days=` | Forecast ledger scorecard per horizon: statuses, within-forecast score for served / model / terrain / persistence with bootstrap CIs, hotspot hit rate vs chance, pooled score, Brier |
 | `GET /verification/examples?status=&horizon_min=&limit=` | Recent forecasts with one status, always with the issued/scored counts they were picked from |
 | `GET /verification/forecast/{id}` | One recorded forecast, its outcome and its pooled grid, for replay |
@@ -1020,6 +1209,14 @@ ledger does, by recording forecasts before their time and checking them after.
   plus model hash, meteo, the fallback flag, fusion weight and the circling
   clusters at issue time (the persistence baseline). Night targets are skipped
   before the model runs. Skips entirely past `LEDGER_METEO_CEILING` calls.
+- **Horizons:** 15 min to 6 h, and **24 h since 3 Dec 2026** — the forward,
+  honest version of `evaluation/day_ahead.py`. Each horizon costs one
+  Open-Meteo request per site per UTC hour (the live cache key holds the
+  horizon), so 7 sites × 24 × 1.3 = **218 billed calls a day per horizon**,
+  traffic or not. Measured by running the issue loop's lookups through the
+  real `fetch_meteo_features` with a counting stand-in: 1,310 → 1,529 a day.
+  The node used ~6,100 of its 10,000 that day. 24 h is the furthest the
+  live request's two days reach.
 - **Score** (`_ledger_score_job`, :07/:22/:37/:52): beacons within
   ±`MATCH_WINDOW_MIN` of the target, soaring, untowed, labelled by `_label_for`,
   200–3000 m AGL, collapsed to one unit per (aircraft, pooled cell). Status:
