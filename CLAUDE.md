@@ -749,6 +749,63 @@ Breaking any of these has taken the app down or silently corrupted results befor
   weather is default values, so trust the terrain ranking, not the percentages.
   The weather bar's figures themselves are not marked.
 
+## Sources for a world thermal model (surveyed 3 Dec 2026)
+
+The aim is worldwide thermal prediction, with Türkiye first among the regions
+it must cover. Its uses (UAVs, agriculture, birds) come after that. Every
+source below is a candidate until the offline harness and the ledger say
+otherwise. Nothing joins the live model without a paired delta clear of zero
+over seeds 0-2: the gate only rejects a reliably worse model (see "Quality
+gate"), so an untested column would be accepted.
+
+**Where each source stands:**
+
+| Source | What it adds | Status |
+|---|---|---|
+| Surface energy fluxes (Open-Meteo: sensible and latent heat, soil moisture, VPD) | The buoyancy source itself. None of it is in `HOURLY_VARS` | Measured null 3 Dec 2026 (`evaluation/surface_flux.py`, 6 Nov buffer, 2,009 units). On top of hires: −0.001 / −0.005 / −0.007 by hour, seed 2 below zero; by day +0.002 / −0.006 / −0.007. Alone by day the columns do rank (`lhf` 0.580, `shf` 0.577, soil moisture 0.567, evaporative fraction 0.435, i.e. drier → more lift), but the model already carries that through radiation, hour and soil temperature. 3,170 Open-Meteo requests, none failed |
+| Meteosat cloud mask (`msg_fes:clm`, 15 min since Sep 2020) | Shade and cumulus over the cell | Measured null 3 Dec 2026: on top of hires +0.003 / +0.001 / −0.006 (seed 2 below zero). Branch `claude/cloud-shadow`, held for a week of observation |
+| IGC logs (pilots, by agreement) | Turkish labels at 1 s | Importer on branch `claude/igc-importer`; waiting for logs |
+| Movebank bird tracks (storks, raptors) | Turkish labels on the Bosphorus and Belen corridors | Same branch (`data/movebank.py`). Burst-mode studies only; per-study licence; needs a Movebank account |
+| thermal.kk7.ch hotspots | Where pilots have climbed, from IGC alone, incl. Türkiye | `evaluation/kk7.py`, evaluation only — see the licence note below |
+| ECOSTRESS LST, 70 m, 2018-, 52°N-52°S | Surface temperature at a resolution that can see inside a map; MODIS/MTG failed at 1-4 km | Not started: needs a free NASA Earthdata account. ISS orbit, so overpass times vary and coverage is sparse |
+| Copernicus Sentinel-1 soil moisture, 1 km, daily, 2015- | Measured wetness instead of the NWP model's | Not started: check that the "Europe" product covers Türkiye; download terms need an account |
+| ICON-D2 (DWD, 2.2 km) | Sensible heat flux and mixed-layer depth at 2 km | Germany and its neighbours only. Open data keeps recent runs, not an archive. Open-Meteo already serves it there |
+| ENRAM / vol2bird weather-radar bird profiles | Migration intensity aloft, for the bird product | Product side, not a thermal label: radar cannot tell birds from insects |
+| Mode-S EHS (EMADDC) | Wind and temperature aloft, the missing input for drift | Not open: served to weather services |
+| E-PROFILE ceilometers | Mixing-layer height | Non-commercial licence; a mixing-height product unconfirmed |
+| PALM LES | A thermal-resolving run for one site (the pitch's simulation estimate) | A project of its own, on a GPU node. Check the licence on its GitLab before use |
+| NVIDIA CorrDiff | AI downscaling to 2-3 km | US model cleared for commercial use; the European checkpoint (ERA5 → COSMO 2.2 km) does not reach Türkiye |
+| Destination Earth | The EU's digital twin of the Earth, phase 3 to June 2028 | Commercial terms not found; ask on platform.destine.eu |
+
+**thermal.kk7.ch: the licence note.** We may train on it for now; that is
+the owners' decision. Before any commercial use, both points below must be
+settled:
+
+- **Licence.** CC BY-NC-SA 4.0. The site's text says the maps "must not be
+  used in commercial applications (paid apps, apps with paid features or
+  ads, commercial services)" without the author's licence. ShareAlike makes
+  anything adapted from it carry the same terms, and a model trained on its
+  columns is an adaptation. So ThermalSense cannot serve or sell anything
+  built on kk7 until M. von Känel licenses it. Ask him before the pilot
+  project, not after.
+- **No automated fetching.** Its robots.txt disallows ClaudeBot,
+  anthropic-ai and Claude-Web from the whole site, and every crawler from
+  `/api/`, where the KML, hotspots and tiles live. `evaluation/kk7.py`
+  fetches nothing (a test pins that). It reads the KML a person downloads
+  with the site's own "Download Hotspots" button.
+
+**A hotspot cannot be a training row.** It has no time and no weather.
+`kk7.py` makes it a per-place column instead, like the 3D blocks, scored
+against hires terrain. To run it, download hotspot KMLs over the buffer's
+regions, then:
+
+    python -m evaluation.kk7 compute --buffer B --kml a.kml --kml b.kml --out kk7.npz
+    python -m evaluation.kk7 score --buffer B --hires hires_under.npz --kk7 kk7.npz
+
+**What needs a person, not code:** a NASA Earthdata account (ECOSTRESS), a
+Movebank account plus each study's permission, kk7 KML downloads by hand,
+and the author's licence before kk7 goes anywhere commercial.
+
 ## API
 
 | Endpoint | Notes |
