@@ -379,8 +379,15 @@ LEDGER_ISSUE_EVERY_MIN = int(os.getenv("LEDGER_ISSUE_EVERY_MIN", "15"))
 # 6 hours, and a horizon the ledger never issued cannot be reported later.
 # One more compute_prediction per site per issue; its meteo hour is cached per
 # 0.1-degree cell like the others, and LEDGER_METEO_CEILING still applies.
+# 1440 added 3 Dec 2026: "where should I fly tomorrow" is the question a user
+# plans by, and evaluation/day_ahead.py measured it only in hindsight.  The
+# cache key holds the horizon and empties every UTC hour, so a horizon costs
+# one request per site per hour whatever the traffic: 7 x 24 x 1.3 = 218.4
+# billed calls a day (measured through fetch_meteo_features with a counting
+# stand-in), against ~6,100 used on the node that day.  24 h is the furthest
+# the two-day request reaches; the target hour was checked at every hour.
 LEDGER_HORIZONS_MIN = [int(h) for h in
-                       os.getenv("LEDGER_HORIZONS_MIN", "15,30,60,120,180,360").split(",") if h.strip()]
+                       os.getenv("LEDGER_HORIZONS_MIN", "15,30,60,120,180,360,1440").split(",") if h.strip()]
 # Sites forecast every issue regardless of traffic: "name:lat:lon;...".
 # Inonu is approximate, and the point of listing it is the Turkiye record even
 # while its traffic is thin — an unverifiable forecast is still an honest one.

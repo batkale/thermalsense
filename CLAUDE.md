@@ -701,6 +701,27 @@ Breaking any of these has taken the app down or silently corrupted results befor
   (forward minus CV −0.004 to −0.008, one clear). The newer model has also seen
   the seven days nearest D, so a gain could not separate quantity from recency.
   Re-run as the buffer grows; `models/score_history.py` answers it forward.
+- **A day-before forecast costs almost nothing, measured 3 Dec 2026**
+  (`evaluation/day_ahead.py`; 6 Nov buffer plus hires terrain, 30 columns,
+  36 scorable days, 40,076 rows, seeds 0–2). Every other score hands the model
+  the weather that happened, `learning_curve` included. Here each day D is
+  scored by the production fit on the days before D only, with the ten meteo
+  columns swapped for GFS issued 00 UTC on D − 1 (24–47 h ahead, Open-Meteo
+  single-runs API, 3,978 requests, none failed) and the night guard applied to
+  that forecast. Pooled AUC, every row of every day as one ranking (the
+  ledger's "is there lift at all"): actual weather 0.685 / 0.685 / 0.698,
+  day-before forecast 0.671 / 0.680 / 0.684, deltas −0.014 / −0.005 / −0.014,
+  two intervals below zero. Yesterday's weather at the same hour
+  (persistence: "use 28 May for 29 May") −0.036 / −0.032 / −0.040, every
+  interval below zero, and it zeroes 5.6% of climbs as dark. Terrain alone
+  0.453. By hour (inside one map) the forecast changes nothing (+0.003 to
+  +0.010). **The loss is the weather model, not the lead time:** where the
+  same-day GFS run was also read (20,048 rows), same-day GFS loses as much as
+  the day-before one (−0.019 / −0.009 / −0.020 against −0.018 / −0.005 /
+  −0.017), and one day of lead is +0.000 ± 0.008 by day. The model is trained
+  on the archive's best-match weather and GFS is a different model, so live
+  `/predict`, which reads best match, should lose less. Caveats: Sep–Nov only,
+  and pooled AUC ranks only the hours and places aircraft flew.
 - **Quality gate:** the challenger and the serving model are scored on identical
   rows from a *frozen, group-disjoint* benchmark (`evaluation/holdout.py`), and
   the challenger is **rejected only when the paired bootstrap CI
@@ -1119,6 +1140,14 @@ ledger does, by recording forecasts before their time and checking them after.
   plus model hash, meteo, the fallback flag, fusion weight and the circling
   clusters at issue time (the persistence baseline). Night targets are skipped
   before the model runs. Skips entirely past `LEDGER_METEO_CEILING` calls.
+- **Horizons:** 15 min to 6 h, and **24 h since 3 Dec 2026** — the forward,
+  honest version of `evaluation/day_ahead.py`. Each horizon costs one
+  Open-Meteo request per site per UTC hour (the live cache key holds the
+  horizon), so 7 sites × 24 × 1.3 = **218 billed calls a day per horizon**,
+  traffic or not. Measured by running the issue loop's lookups through the
+  real `fetch_meteo_features` with a counting stand-in: 1,310 → 1,529 a day.
+  The node used ~6,100 of its 10,000 that day. 24 h is the furthest the
+  live request's two days reach.
 - **Score** (`_ledger_score_job`, :07/:22/:37/:52): beacons within
   ±`MATCH_WINDOW_MIN` of the target, soaring, untowed, labelled by `_label_for`,
   200–3000 m AGL, collapsed to one unit per (aircraft, pooled cell). Status:
