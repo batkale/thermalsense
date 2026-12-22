@@ -722,6 +722,20 @@ def gate_stats(now: float | None = None) -> dict:
             "quarantined_now": held}
 
 
+def in_memory() -> dict:
+    """
+    How much of the feed is held in memory, for /training/status.
+
+    Trail points are the one that grows with the season: up to _BBUF_MAX per
+    aircraft (~0.3 KB each) while anyone has the map open, so ~50 MB over a
+    December feed of 280 aircraft and ~400 MB over a summer one of 2,200.
+    """
+    with _bbuf_lock:
+        points = sum(len(b) for b in _beacon_buffers.values())
+    return {"aircraft": len(_live_gliders), "tracks": len(_tracks),
+            "trail_points": points, "unsaved_beacons": len(_pending)}
+
+
 def _stream_thread() -> None:
     """Persistent APRS TCP loop — reconnects automatically on any error."""
     global _active_socket

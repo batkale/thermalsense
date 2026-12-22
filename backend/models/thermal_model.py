@@ -14,6 +14,7 @@ from config import (MODEL_PATH, BUFFER_PATH, GRID_RADIUS, LAT_MIN, LAT_MAX, LON_
                     PRIORITY_BBOX, PRIORITY_SEED_LIMIT)
 from evaluation.holdout import split as bench_split
 from evaluation.metrics import grouped_auc, paired_delta_ci
+from models.xgb_thread import in_own_thread
 from pipeline.feature_engineering import FEATURE_COUNT, COL_HIRES, HIRES_COUNT, LEGACY_WIDTHS
 
 
@@ -972,13 +973,15 @@ class ThermalModel:
             log.info("[model] no new samples since the last fit — skipping fit")
             return
 
-        # to_thread for the same reason as predict(): the fit is pure CPU and the
-        # app runs a single worker, so calling it inline froze every request for
-        # the duration of the boosting run.  Only one fit runs at a time — both
-        # callers hold _training_lock in main.py — and rebinding self.model is a
-        # single attribute assignment, so a concurrent predict() sees either the
-        # old model or the new one, never a half-built state.
-        await asyncio.to_thread(self.fit_and_gate)
+        # Off the event loop for the same reason as predict(): the fit is pure CPU
+        # and the app runs a single worker, so calling it inline froze every
+        # request for the duration of the boosting run.  On a thread of its own
+        # rather than a pool one because the fit scores the challenger and the
+        # serving model there (see in_own_thread).  Only one fit runs at a time —
+        # both callers hold _training_lock in main.py — and rebinding self.model
+        # is a single attribute assignment, so a concurrent predict() sees either
+        # the old model or the new one, never a half-built state.
+        await in_own_thread(self.fit_and_gate)
         # Cleared only once the fit has returned, so a fit that raised or was
         # cut off by the cycle timeout runs again next cycle.  Nothing appends
         # meanwhile: every caller holds _training_lock.
@@ -1707,16 +1710,19 @@ class ThermalModel:
         )
         rng  = np.random.default_rng()
         runs = np.empty((_MC_SAMPLES, features.shape[0]))
+        # One working copy for all passes.  A fresh one per pass was 50
+        # allocations of ~9.7 MB for every map, to change ten of its 30 columns.
+        f = features.copy()
         for i in range(_MC_SAMPLES):
-            f = features.copy()
             for col, kind, scale in _MC_NOISE:
                 if col >= f.shape[1]:
                     continue
                 noise = rng.standard_normal() * scale
+                # Always from the untouched column, so passes never add up.
                 if kind == "rel":
-                    f[:, col] *= (1.0 + noise)
+                    np.multiply(features[:, col], 1.0 + noise, out=f[:, col])
                 else:
-                    f[:, col] += noise
+                    np.add(features[:, col], noise, out=f[:, col])
             runs[i] = scorer(f)
         mean = np.clip(runs.mean(axis=0), 0, 1)
         std  = runs.std(axis=0)

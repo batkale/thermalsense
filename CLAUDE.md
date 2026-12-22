@@ -78,8 +78,9 @@ local `cache/terrain-copernicus/points.json` held 200 entries, all
 | [backend/pipeline/hires_terrain.py](backend/pipeline/hires_terrain.py) | The 8 full-resolution terrain columns (slope, northness, eastness, ruggedness, TPI at 150/400/1000/2500 m), vectorised. `evaluation/hires_terrain.py` stays the scalar reference they were measured with; a test pins the two together |
 | [backend/pipeline/solar.py](backend/pipeline/solar.py) | Sun position, per-cell cos(incidence). Candidate feature, evaluation-only so far |
 | [backend/models/thermal_model.py](backend/models/thermal_model.py) | `ThermalModel`: load/save, MC-dropout predict, online retrain + quality gate, physics fallback |
+| [backend/models/xgb_thread.py](backend/models/xgb_thread.py) | `in_own_thread`: every call that asks a booster for a result goes through it. XGBoost keeps its last result per (thread, model) until the thread exits, so the thread must end with the call. A test fails on any that does not |
 | [backend/data/ogn_client.py](backend/data/ogn_client.py) | APRS TCP client, beacon parser, plausibility gate (`_admit`), SQLite history, retention purge |
-| [backend/data/meteo_client.py](backend/data/meteo_client.py) | Open-Meteo forecast + historical NWP (no API key). Archived hours are cached to disk forever, keyed on the same (0.5°, hour) bucket `/seed` groups on — 10k calls/day against ~1M buckets a year means an uncached rebuild is months, not an afternoon, and Open-Meteo revises its archive so an uncached rebuild would not even reproduce the same buffer |
+| [backend/data/meteo_client.py](backend/data/meteo_client.py) | Open-Meteo forecast + historical NWP (no API key). Archived hours are cached to disk forever, keyed on the same (0.5°, hour) bucket `/seed` groups on — 10k calls/day against ~1M buckets a year means an uncached rebuild is months, not an afternoon, and Open-Meteo revises its archive so an uncached rebuild would not even reproduce the same buffer. Memory holds an index of that file and the 5,000 hours last used, not all of it |
 | [backend/data/terrain_client.py](backend/data/terrain_client.py) | Elevation lookups, grid snapping, disk cache. `TERRAIN_SOURCE=copernicus` (default) reads Copernicus first and sends only the points it cannot answer to OpenTopoData; each source has its own cache directory so the two are never stitched into one grid. Both in-memory caches are bounded LRUs, and points persist as an append-only journal (`points.bin`) — see "Resource budget" |
 | [backend/data/dem_client.py](backend/data/dem_client.py) | Copernicus GLO-30 COG reader: range requests on public S3, no key, no quota. Verified against GDAL on 65 points (Türkiye, Alps, >50°N, both hemispheres, integer-degree edges): max difference 0.0000 m. A missing tile is `None`, never 0 m |
 | [backend/data/cog.py](backend/data/cog.py) | Minimal COG parsing shared by land cover and elevation: little-endian tiled DEFLATE, integer and float samples, horizontal and floating-point predictors |
@@ -204,7 +205,7 @@ Breaking any of these has taken the app down or silently corrupted results befor
   `MAX_SAMPLE_GRIDS` (60) candidate grids and stops early on whichever of three
   bounds arrives first: that count, `SAMPLE_TIME_BUDGET_S` (150 s, against the
   cycle's own `UPDATE_INTERVAL - 30` deadline), or Open-Meteo's 10,000 forecast
-  calls for the day. The fit runs via `asyncio.to_thread`.
+  calls for the day. The fit runs off the event loop (`in_own_thread`).
 - **Why the old fixed 20 is gone:** it existed to spare OpenTopoData's
   1,000/day, which Copernicus removed, and it held collection to ~200 samples a
   day — weeks from the 30 mixed-label groups the gate needs. The 1.1 s pacing
@@ -1127,8 +1128,8 @@ ahead. Traps:
 The deployment target is 2 vCPU / 896 MB, and most odd-looking choices come from it.
 
 - `PREDICT_CONCURRENCY=1` — predictions are queued, not parallelised. Each is
-  core-bound and holds ~30 MB; `asyncio.to_thread` would otherwise hand out
-  `min(32, cpu_count+4)` threads, each spawning its own OpenMP pool.
+  core-bound and holds ~30 MB; without the semaphore every request would get a
+  thread at once, each spawning its own OpenMP pool.
 - `XGB_FIT_THREADS=1` (the background job yields cores), `XGB_PREDICT_THREADS`
   takes all of them.
 - `mem_limit: 3584m` on the app service. It was 700m from the 896 MB box
@@ -1211,7 +1212,8 @@ The deployment target is 2 vCPU / 896 MB, and most odd-looking choices come from
   job — would push sshd and the Azure agent into swap before the cgroup's
   OOM killer fires, which is the 18 Sep outage. Page cache alone cannot do
   that; the kernel reclaims it. If `memory_mb.cgroup.anon` climbs past
-  ~2 GB, go back to 2560m (host keeps ~1.3 GB). Check it
+  ~2 GB, go back to 2560m (host keeps ~1.3 GB) — it has, see the 22 Dec
+  entry below. Check it
   held with `/training/status` → `terrain.copernicus.blocks` (downloads
   today), `terrain.cached.dem` and `memory_mb` (process RSS, cgroup
   anon/file, refaults, times at max), which exist for exactly this — the
@@ -1224,6 +1226,50 @@ The deployment target is 2 vCPU / 896 MB, and most odd-looking choices come from
   re-measure the seed's duration with the warmer caches before raising it),
   `MAX_SAMPLE_GRIDS` (binds at 60, but it costs Open-Meteo calls and time,
   not RAM).
+- **2.4 GB of anonymous memory on 22 Dec 2026, of which ~1.1 GB was meant to be
+  there.** Read live, 17 days after the last deploy. The caches were measured
+  on a PC at the node's sizes:
+
+  | | MB |
+  |---|---|
+  | the process itself (live, just after the 4 Dec restart) | 330 |
+  | compressed DEM blocks (`DEM_RAW_CACHE_MB`) | 383 |
+  | full-resolution grids | 79 |
+  | archived weather kept as dicts (40,000 h assumed) | 68 |
+  | training buffer, 142k rows | 57 |
+  | aircraft trails, 280 × 600 points | 52 |
+  | terrain points 51, decoded DEM 32, elevation grids 19, other 4 | 106 |
+  | **reported by nothing** | **~1,300** |
+
+  The last line, split by when it appeared. Only the third is explained by a
+  measurement; the first two are the likeliest reading of three live figures:
+  - **~300 MB within a day of a restart** (the 27 Nov reading): freed memory
+    glibc did not give back. Too quick for the next one to explain.
+  - **~670 MB over the next 17 days**, ~40 a day. XGBoost's copies of retired
+    models can reach ~60 a day, if Linux never gives a new model an old one's
+    address. Windows nearly always does, so there the same code levels off.
+  - **~330 MB the night `/verification/summary?days=30` was read.** It decoded
+    every outcome before using any: 8× the stored JSON, over 1 GB for one
+    public GET (`vmhwm` 2,413 → 3,188).
+
+  Fixed: `in_own_thread`; the summary reads 500 outcomes at a time (128 → 8 MB
+  on 15 MB of JSON, output identical byte for byte); archived weather is an
+  index (0.12 KB an hour) plus the 5,000 hours last used; `predict()` reuses one
+  work array instead of copying 10 MB fifty times (~10% faster on a PC); and `MALLOC_*`
+  in the Dockerfile stops glibc raising its own thresholds. **None of it has run
+  on Linux yet, and only Linux can show the last one.** After a deploy read
+  `/training/status`: `memory_mb.heap.held_free` growing is the allocator;
+  `heap.in_use` growing with the caches full (`terrain.cached`,
+  `meteo_api.cached`, `feed.in_memory`) is something still holding on.
+  Expect 1.0–1.3 GB at rest, and up to ~1.9 GB in summer: 600-point trails for
+  the 2,200 aircraft of a July afternoon are ~400 MB, kept while a map is open.
+- **`mem_limit` 2560m is due, by the rule above, and must arrive with a deploy.**
+  `docker compose up -d` replaces the container, so the new process meets the
+  new cap at ~330 MB. `docker update` on the running one would leave ~185 MB
+  above the 2,375 it held, about what one refit takes (+120–160 MB). If something
+  still grows 40–60 MB a day, 2560m turns it into a restart every three weeks
+  or so; 3584m turns it into the 18 Sep outage. Do not go lower: summer needs
+  ~1.9 GB plus room for the DB cache.
 
 **Upstream ceilings:** Copernicus DEM has no key and no quota (the terrain
 default); OpenTopoData 1000 calls/day and 1 req/s, now only the fallback — as
