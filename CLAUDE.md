@@ -681,14 +681,49 @@ Breaking any of these has taken the app down or silently corrupted results befor
   not persist `n_jobs`, so the reload path was never affected; a test pins this.
 - **Uncertainty:** `predict()` runs `_MC_SAMPLES = 50` passes with per-column
   noise on the meteo features only (terrain columns are never perturbed) and
-  returns mean plus std. This is the CPU bottleneck: ~2M rows per request,
+  returns mean plus std, uncalibrated; `compute_prediction` carries both
+  through `calibrate()` (the std to first order). This is the CPU bottleneck: ~2M rows per request,
   0.48–0.53 s warm on the VM, ~2.4 s cold (terrain/meteo cache miss, not the
   model).
-- **Physics fallback** runs when no model is loaded and yields realistic
+- **Served probabilities are calibrated, since 27 Nov 2026**
+  (`ThermalModel.calibrate`, `calibrate_probs`, `prior_weight`).
+  - **The defect:** the fit's `scale_pos_weight = neg/pos` (~3.1 on the live
+    buffer) multiplies every output's odds by that weight. Ranking was
+    unaffected, but the numbers read as if every other cell had a climb.
+  - **Measured on 3,090 ledger forecasts:** served maps averaged 0.48 where
+    25% of aircraft climbed. Brier skill against a flat base rate was −0.34 at
+    15 min and −1.54 at 6 h. Live fusion and the 1000 m map altitude are not
+    the cause.
+  - **The fix:** divide the odds back by the weight. The weight is read off the
+    booster's own saved config (`learner.objective.reg_loss_param`), so the
+    model already serving was corrected without a refit. Nothing is learned
+    from labels.
+  - **Applied last in `compute_prediction`,** after the terrain multiplier and
+    live fusion. It is monotone, so no ranking changes anywhere: the gate (which
+    therefore skips it), the offline harness, and the ledger's within-map scores
+    and hotspot hits are all unaffected.
+  - **Replayed on the same forecasts:** Brier improved at every horizon, by
+    0.042 to 0.069, every interval clear of zero. Skill became −0.06 (15 min),
+    −0.03 (1 h), −0.09 (3 h) and −0.21 (6 h).
+  - **What is left:** the mean forecast is still high late in the day (0.13
+    against 0.055 observed at 6 h). That is the model, not the weight.
+  - **The alternative, measured offline** (6 Nov buffer, 22 columns): fitting
+    without the weight was equally calibrated (Brier skill +0.10). Served
+    ranking was +0.010 / +0.005 / +0.020 over seeds 0–2, two clear of zero,
+    because the weighted product clips ~2% of cells at 1.0. Not shipped: it
+    changes what the gate compares.
+  - **Display:** the colour breaks moved from 35/65% to 15/35%
+    (`thermalColor.js`), where those two land under the correction, so a map
+    looks much as it did. The 3D columns and the peak readout follow.
+  - **Ledger:** `SERVED_TRANSFORM` goes into the ledger's `model_version`, so
+    forecasts before and after the change never share a version.
+- **Physics fallback** runs when no model is loaded and yields
   0.32–0.88 probabilities. A *blank* map therefore means an HTTP 500 or
   `no_insolation`, not the fallback. Note the fallback ranks cells no better
   than chance within a group (0.515 [0.478, 0.565]) — it produces plausible
-  absolute numbers, not a usable heatmap.
+  absolute numbers, not a usable heatmap. It is not calibrated (there is no
+  weight to take out), so on the 15/35% colour breaks it draws hotter than a
+  model's map.
 - **Night guard:** `/predict` zeroes the grid and sets `no_insolation: true`
   when `solar_ghi < _MIN_SOLAR_GHI`. Training drops those rows, so the model has
   never seen the regime and was extrapolating — measured on the live site at

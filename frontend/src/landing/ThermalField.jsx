@@ -47,8 +47,11 @@ function mulberry32(seed) {
   };
 }
 
-// The app's own ramp (thermalColor in ThermalMap.jsx), a little more opaque
-// because here it sits on flat dark ground instead of satellite imagery.
+// The app's ramp as it was before the backend calibrated its output (27 Nov
+// 2026; services/thermalColor.js now breaks at 15/35%), kept because this
+// simulated field is drawn on a 0-1 scale of its own, not model output. A
+// little more opaque, because here it sits on flat dark ground instead of
+// satellite imagery.
 function heatColor(p) {
   if (p < 0.04) return null;
   const a = 0.16 + p * 0.74;

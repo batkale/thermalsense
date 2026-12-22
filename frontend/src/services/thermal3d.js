@@ -384,6 +384,10 @@ export function composeGround(rel, frame, imagery, heatmap, gridMeta) {
 
 const HOTSPOT_BLOCK = 8;       // cells per side, ~400 m: about a thermal's catchment
 const MAX_COLUMNS   = 14;
+// The probability at which a column and its bubbles are fully opaque. It was
+// 0.5 before the backend calibrated its output (27 Nov 2026); 0.25 is where
+// 0.5 lands under that correction, so the same column draws as it did.
+const OPAQUE_AT     = 0.25;
 
 /**
  * Where to stand the columns: blocks of the heatmap that are local maxima, in
@@ -544,7 +548,7 @@ export function buildThermals({ spots, rel, frame, topM, wind, cumulus, pxPerMet
               base.z + drift.y * h + Math.cos(t * 2 * Math.PI + wobble) * 25];
     };
     const [cr, cg, cb] = thermalRGB(spot.p).map(v => v / 255);
-    const opacity = 0.22 + 0.55 * Math.min(1, spot.p / 0.5);
+    const opacity = 0.22 + 0.55 * Math.min(1, spot.p / OPAQUE_AT);
 
     // Rings stacked level, not perpendicular to the lean: a drifting plume is a
     // column of air displaced sideways, not a tilted pipe.
@@ -602,7 +606,7 @@ export function buildThermals({ spots, rel, frame, topM, wind, cumulus, pxPerMet
       uSpeed: { value: 0.055 + 0.05 * spot.s },
       uWobble: { value: wobble }, uPx: pxPerMetre,
       uColor: { value: new THREE.Vector3(0.55 + cr * 0.45, 0.55 + cg * 0.45, 0.55 + cb * 0.45) },
-      uOpacity: { value: 0.55 + 0.4 * Math.min(1, spot.p / 0.5) },
+      uOpacity: { value: 0.55 + 0.4 * Math.min(1, spot.p / OPAQUE_AT) },
     };
     const bubbles = new THREE.Points(bg, new THREE.ShaderMaterial({
       uniforms: bubbleUniforms, vertexShader: BUBBLE_VERT, fragmentShader: BUBBLE_FRAG,

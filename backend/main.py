@@ -657,6 +657,12 @@ async def compute_prediction(lat: float, lon: float, alt: int | float | None,
     fusion_weight = live_fusion_weight(forecast_h)
     heatmap = _apply_ogn_fusion(model_heatmap, live_gliders, grid_lat, grid_lon,
                                 radius, grid_rows, grid_cols, weight=fusion_weight)
+    # Last, so it is a monotone map of the finished values and changes no
+    # ranking: the fit's class weighting taken back out (ThermalModel.calibrate).
+    # The fusion blobs were sized against the uncorrected scale and are left
+    # there; resizing them is a ledger question of its own.
+    heatmap, _ = model.calibrate(heatmap)
+    model_heatmap, heatmap_std = model.calibrate(model_heatmap, heatmap_std)
     # Below the training floor the model is answering a question it was
     # never shown.  _MIN_SOLAR_GHI drops these rows at collection precisely
     # because no thermal can form without surface heating, so every night

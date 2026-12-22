@@ -1,4 +1,5 @@
 import asyncio
+import json
 import os
 import logging
 import tempfile
@@ -29,6 +30,62 @@ def _model_view(clf, X: np.ndarray) -> np.ndarray:
     """
     width = getattr(clf, "n_features_in_", None)
     return X if width is None or width == X.shape[1] else X[:, :width]
+
+
+def prior_weight(clf) -> float:
+    """
+    The scale_pos_weight a model was fitted under, read off its own booster.
+
+    fit_and_gate weights positives by neg/pos so the fit sees balanced classes.
+    That costs ranking nothing, but it multiplies the odds of every output by
+    the weight, so the map reads as though every other cell had a climb.
+    Measured on the forecast ledger on 27 Nov 2026 (3,090 forecasts): served
+    maps averaged 0.48 where 25% of aircraft were climbing, and the Brier skill
+    against a flat base rate was below zero at every horizon (-0.34 at 15 min,
+    -1.54 at 6 h).
+
+    XGBoost keeps the weight in the booster's saved config
+    (learner.objective.reg_loss_param), so a model saved before this existed
+    carries it too and is corrected without a refit.  Anything without one
+    (no booster, another objective, a test stub) gets 1, which leaves its
+    output as it is.  Cached on the object: a promotion replaces it.
+    """
+    cached = getattr(clf, "_ts_prior_weight", None)
+    if cached is not None:
+        return cached
+    w = 1.0
+    try:
+        cfg = json.loads(clf.get_booster().save_config())
+        w = float(cfg["learner"]["objective"]["reg_loss_param"]["scale_pos_weight"])
+    except Exception:
+        w = 1.0
+    if not np.isfinite(w) or w <= 0:
+        w = 1.0
+    try:
+        clf._ts_prior_weight = w
+    except AttributeError:
+        pass
+    return w
+
+
+def calibrate_probs(p, w: float, std=None):
+    """
+    Take a class weight back out of probabilities: divide their odds by w.
+
+    This is the exact inverse of what scale_pos_weight does to a calibrated
+    classifier's output, not a fit: nothing here is learned from labels.  It is
+    monotone, so it changes no ranking.  std, when given, is the Monte Carlo
+    spread around p and is carried through the same map to first order
+    (times the slope w / (p + w(1-p))^2 at p).  Returns (p, std).
+    """
+    p = np.clip(np.asarray(p, dtype=float), 0.0, 1.0)
+    if w == 1.0:
+        return p, None if std is None else np.asarray(std, dtype=float)
+    denom = p + w * (1.0 - p)
+    out = p / denom
+    if std is None:
+        return out, None
+    return out, np.asarray(std, dtype=float) * w / denom ** 2
 
 
 def _set_aside(path: Path, suffix: str) -> Path | None:
@@ -442,6 +499,11 @@ _MC_NOISE: list[tuple[int, str, float]] = [
 ]
 
 class ThermalModel:
+    # Names what calibrate() does to served values.  forecast_ledger mixes it
+    # into model_version, so a forecast recorded after a change to it never
+    # shares a version with one recorded before, even from the same booster.
+    SERVED_TRANSFORM = "prior-corrected-1"
+
     def __init__(self):
         self.model = None
         self._buffer_X: list[np.ndarray] = []
@@ -564,7 +626,9 @@ class ThermalModel:
         old gate scored the classifier alone and therefore never measured the
         artefact being served.  MC noise is skipped deliberately: it perturbs
         meteo columns, which are constant within a group, so it cannot change
-        within-group ranking and would only add variance.
+        within-group ranking and would only add variance.  calibrate() is
+        skipped for the same kind of reason: it is monotone and applied last,
+        so it cannot change any ranking this score is made of.
         """
         return clf.predict_proba(_model_view(clf, X))[:, 1] * self._terrain_multiplier(X)
 
@@ -1721,6 +1785,31 @@ class ThermalModel:
         mean = np.clip(runs.mean(axis=0), 0, 1)
         std  = runs.std(axis=0)
         return mean.tolist(), std.tolist()
+
+    def calibrate(self, probs, std=None):
+        """
+        Served probabilities with the fit's class weighting taken back out.
+
+        See prior_weight for why they need it.  compute_prediction calls this
+        last, after the terrain multiplier and the live-thermal fusion, and the
+        map is monotone, so no ranking changes anywhere: the gate, the offline
+        harness and the ledger's within-map scores and hotspot hits are what
+        they would have been.  Only the numbers change.  Replayed on 3,090
+        ledger forecasts (27 Nov 2026, w = 3.13) it cut the Brier score at
+        every horizon, by 0.042 to 0.069 with every interval clear of zero, and
+        left the mean forecast at 0.28 against 0.25 observed at 15 min and 0.13
+        against 0.055 at 6 h — still high late in the day, which is the model,
+        not the weight.
+
+        The physics fallback (no model) is returned as it is: it has no weight
+        to take out.  A promotion between predict() and this call would apply
+        the new model's weight to the old one's map; consecutive fits differ
+        in neg/pos by thousandths, so it is left at that.
+
+        Returns (probs, std) as arrays; std is None when none was given.
+        """
+        w = prior_weight(self.model) if self.model is not None else 1.0
+        return calibrate_probs(probs, w, std)
 
     def _terrain_multiplier(self, features: np.ndarray) -> np.ndarray:
         """

@@ -187,6 +187,10 @@ def model_version(model) -> str:
 
     Hashing is ~10 ms for a 1 MB booster and is cached on object identity: a
     promotion replaces the object, so a new model always gets a new hash.
+
+    The model's SERVED_TRANSFORM goes into the hash too.  The same booster
+    served before and after the calibration of 27 Nov 2026 drew different
+    numbers, and a forecast's version has to say which.
     """
     global _version_cache
     clf = getattr(model, "model", None)
@@ -196,7 +200,8 @@ def model_version(model) -> str:
         return _version_cache[1]
     try:
         raw = bytes(clf.get_booster().save_raw("json"))
-        v = hashlib.sha1(raw).hexdigest()[:12]
+        tag = str(getattr(model, "SERVED_TRANSFORM", "")).encode()
+        v = hashlib.sha1(raw + tag).hexdigest()[:12]
     except Exception:
         v = f"obj{id(clf):x}"
     _version_cache = (id(clf), v)

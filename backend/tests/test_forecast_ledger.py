@@ -67,6 +67,9 @@ def _patch_predict(monkeypatch, meteo, gliders=()):
             n = features.shape[0]
             return np.full(n, 0.3), np.full(n, 0.05)
 
+        def calibrate(self, probs, std=None):
+            return np.asarray(probs, float), std
+
     monkeypatch.setattr(main, "fetch_meteo_features", fake_meteo)
     monkeypatch.setattr(main, "fetch_elevation_grid", elev)
     monkeypatch.setattr(main, "fetch_ogn_gliders", live)

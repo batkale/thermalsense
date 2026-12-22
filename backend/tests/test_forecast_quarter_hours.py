@@ -206,6 +206,9 @@ def predict_deps(monkeypatch):
             n = features.shape[0]
             return np.full(n, 0.4), np.full(n, 0.1)
 
+        def calibrate(self, probs, std=None):
+            return np.asarray(probs, float), std
+
     monkeypatch.setattr(main, "fetch_meteo_features", meteo)
     monkeypatch.setattr(main, "fetch_elevation_grid", elev)
     monkeypatch.setattr(main, "fetch_ogn_gliders", gliders)
