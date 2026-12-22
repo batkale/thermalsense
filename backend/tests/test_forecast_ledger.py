@@ -7,7 +7,11 @@ horizon instead of being pasted onto every future map, and a map built on the
 synthetic weather fallback says so.
 """
 
+import asyncio
+import json
 import sqlite3
+import sys
+import time
 from datetime import datetime, timedelta, timezone
 
 import numpy as np
@@ -306,6 +310,143 @@ async def test_issue_job_records_one_forecast_per_horizon(monkeypatch):
     con.close()
     assert [(r[0], r[1]) for r in rows] == [("Inonu", 15), ("Inonu", 120)]
     assert rows[0][2] > 0 and rows[1][2] == 0
+
+
+# --- the summary: the same numbers for far less work ----------------------------
+
+def _scored_ledger(path, outcomes):
+    """A ledger holding (horizon, status, units), a unit being its label and what
+    each ranker said there: served, model, terrain, persistence."""
+    con = ledger.connect(path)
+    for h, status, units in outcomes:
+        fid = _record(con, _prediction(horizon_min=h), h)
+        pos = sum(u[0] for u in units)
+        metrics = {"n_pos": pos, "n_neg": len(units) - pos, "pos_hot": pos // 2, "units": units}
+        con.execute("INSERT INTO outcomes (forecast_id, scored_at, rules_version, status, metrics) "
+                    "VALUES (?,?,1,?,?)", (fid, ledger._iso(TGT), status, json.dumps(metrics)))
+    con.commit()
+    con.close()
+
+
+def _units(rng, n, share, steps=None):
+    """n units, `share` of them climbs.  steps: stored grids hold 256 levels, so ties."""
+    label = rng.random(n) < share
+    v = rng.random((n, 4)) * 0.8 + 0.2 * label[:, None]
+    if steps:
+        v = np.rint(v * steps) / steps
+    return [[int(l), *map(float, row)] for l, row in zip(label, v)]
+
+
+def _looped_concordance(pos, neg):
+    """How pairs were counted until December 2026: average ranks, one tie at a time."""
+    if pos.size == 0 or neg.size == 0:
+        return 0.0, 0
+    allv = np.concatenate([pos, neg])
+    order = allv.argsort(kind="mergesort")
+    ranks = np.empty_like(order, dtype=float)
+    sv = allv[order]
+    i = 0
+    while i < len(sv):
+        j = i
+        while j + 1 < len(sv) and sv[j + 1] == sv[i]:
+            j += 1
+        ranks[order[i:j + 1]] = (i + j) / 2.0 + 1
+        i = j + 1
+    u = ranks[:pos.size].sum() - pos.size * (pos.size + 1) / 2.0
+    return float(u), int(pos.size * neg.size)
+
+
+def _restacked_interval(per_fc, boot, rng):
+    """And the pooled interval: every resample's units stacked and ranked again."""
+    def pooled(idx):
+        sel = np.vstack([per_fc[k] for k in idx])
+        return ledger._auc(sel[:, 0], sel[:, 1])
+    return ledger._ci(pooled, len(per_fc), boot, rng)
+
+
+def test_the_fast_summary_gives_every_digit_the_slow_one_gave(tmp_path, monkeypatch):
+    rng = np.random.default_rng(0)
+    path = tmp_path / "ledger.db"
+    _scored_ledger(path, (
+        # a normal horizon, some of its forecasts holding only climbs or only sink
+        [(15, "supported", _units(rng, int(rng.integers(1, 30)), 0.3, 20)) for _ in range(40)]
+        + [(15, "unverifiable", []), (15, "excluded", [])]
+        + [(30, "contradicted", _units(rng, 25, 0.4)) for _ in range(20)]       # no ties
+        + [(60, "supported", _units(rng, 25, 0.4, 255))]        # one forecast: no interval
+        + [(120, "supported", _units(rng, 10, 1.1, 255)) for _ in range(5)]     # no sink at all
+        + [(180, "excluded", [])]))
+    monkeypatch.setattr(ledger, "round", lambda v, digits: v, raising=False)    # every digit
+
+    def summary():
+        return ledger.horizon_summary(path, days=30, boot=80, now=TGT, seed=3)
+
+    fast = summary()
+    monkeypatch.setattr(ledger, "_concordance", _looped_concordance)
+    monkeypatch.setattr(ledger, "_pooled_auc_ci", _restacked_interval)
+    assert fast == summary()
+
+    by_h = {r["horizon_min"]: r for r in fast["horizons"]}
+    assert by_h[15]["pooled_served"]["lo"] < by_h[15]["pooled_served"]["hi"]
+    assert 0 < by_h[15]["within_served"]["forecasts"] < by_h[15]["forecasts_with_units"] == 40
+    assert by_h[60]["pooled_served"]["value"] and by_h[60]["pooled_served"]["lo"] is None
+    assert by_h[120]["pooled_served"] is None and by_h[120]["base_rate"] == 1
+    assert by_h[180]["brier"] is None
+
+
+def test_a_resample_does_not_walk_every_unit_in_python(tmp_path):
+    """
+    /verification/summary took minutes because the loop over ties ran for every
+    unit of every resample.  Counted in lines run rather than in seconds, so a
+    busy machine cannot fail it: 2 a unit now, 235 then.
+    """
+    rng, path = np.random.default_rng(0), tmp_path / "ledger.db"
+    forecasts, each, ran = 40, 150, 0
+    _scored_ledger(path, [(15, "supported", _units(rng, each, 0.3, 255)) for _ in range(forecasts)])
+
+    def count(frame, event, arg):
+        nonlocal ran
+        if frame.f_globals is not vars(ledger):
+            return None
+        ran += event == "line"
+        if ran > 10 * forecasts * each:
+            raise AssertionError("ten lines of Python for every unit, and still going")
+        return count
+
+    before = sys.gettrace()
+    sys.settrace(count)
+    try:
+        s = ledger.horizon_summary(path, days=30, boot=100, now=TGT)
+    finally:
+        sys.settrace(before)
+    assert s["horizons"][0]["pooled_served"]["lo"] is not None
+
+
+async def test_summaries_are_computed_one_at_a_time_and_kept_a_while(monkeypatch):
+    """Each one holds a worker thread, and the live machine has six for everything."""
+    running, most, computed = 0, 0, []
+
+    def slow(path, days):
+        nonlocal running, most
+        running += 1
+        most = max(most, running)
+        computed.append(days)
+        time.sleep(0.05)
+        running -= 1
+        return {"days": days}
+
+    monkeypatch.setattr(ledger, "horizon_summary", slow)
+    monkeypatch.setattr(main, "_verification_cache", {}, raising=False)
+    # A lock belongs to the first event loop that waits on it; this test has its own.
+    monkeypatch.setattr(main, "_verification_lock", asyncio.Lock(), raising=False)
+    asked = [30, 7, 30, 1, 7]
+    got = await asyncio.gather(*(main.verification_summary(d) for d in asked))
+    assert [g["days"] for g in got] == asked
+    assert most == 1
+    assert sorted(computed) == [1, 7, 30]           # whoever waited shares the answer
+
+    monkeypatch.setattr(main, "VERIFICATION_CACHE_S", 0)
+    await main.verification_summary(30)
+    assert len(computed) == 4                       # and it is not kept for ever
 
 
 # --- scoring from the Parquet archive -----------------------------------------

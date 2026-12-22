@@ -1050,6 +1050,14 @@ ledger does, by recording forecasts before their time and checking them after.
   parity test pins the two sources to the same outcome on the same beacons,
   but a vario within float32 rounding of a threshold could still be labelled
   differently. Rules are unchanged, so `RULES_VERSION` stays 1.
+- **The summary is computed one at a time and kept for 10 minutes**
+  (`VERIFICATION_CACHE_S`): the endpoint is public, and each run holds one of
+  the six worker threads. At the live size of 22 Dec 2026 (74,500 outcomes) it
+  took 225 s on a PC and now takes 8, most of that reading the stored JSON, so
+  a faster ranking would gain little more. The output did not change by a digit
+  and must not: the rankings only add whole and half numbers, so a faster form
+  has to match exactly (a test compares it with the old loops), and changing the
+  order of the `rng` draws would move every interval.
 
 **Sky and local clock** (`weather.condition`, `is_day`, `utc_offset_s`,
 `timezone` in `/predict`, and `/weather`): `weathercode` and `is_day` ride in

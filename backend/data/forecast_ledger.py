@@ -561,20 +561,15 @@ def score_due(ledger_path, beacon_db_path, soaring_types, label_for,
 def _concordance(pos: np.ndarray, neg: np.ndarray) -> tuple[float, int]:
     """Pairs where a positive outranks a negative (ties half), and pair count.
 
-    Mann-Whitney U from average ranks.  The ranks were averaged over ties in a
-    Python loop until 6 Dec 2026; at a month of forecasts the pooled interval
-    ran it 300 times over ~1M units and /verification/summary?days=7 or 30
-    never answered.  np.unique gives the same average ranks in one pass.
+    Mann-Whitney U: for each positive, the negatives below it and half of those
+    level with it, which is what average ranks over ties come to.  Exact, since
+    it only adds whole and half numbers.  Until December 2026 the ranks were
+    averaged in a Python loop, which a month of forecasts ran 300 times over
+    every unit of a horizon: /verification/summary took minutes.
     """
-    if pos.size == 0 or neg.size == 0:
-        return 0.0, 0
-    allv = np.concatenate([pos, neg])
-    _, inv, counts = np.unique(allv, return_inverse=True, return_counts=True)
-    start = np.cumsum(counts) - counts                 # 0-based first rank of each value
-    ranks = (start + (counts + 1) / 2.0)[inv]          # 1-based average rank
-    r_pos = ranks[:pos.size].sum()
-    u = r_pos - pos.size * (pos.size + 1) / 2.0
-    return float(u), int(pos.size * neg.size)
+    neg = np.sort(neg)
+    twice = neg.searchsorted(pos, "left") + neg.searchsorted(pos, "right")
+    return float(twice.sum() / 2.0), int(pos.size * neg.size)
 
 
 def _auc(labels: np.ndarray, scores: np.ndarray) -> float | None:
@@ -716,15 +711,16 @@ def _horizon_row(con: sqlite3.Connection, since: str, h: int, boot: int, rng) ->
            "units_neg": int(tallies[:, 1].sum()),
            "forecasts_with_units": len(judged)}
 
-    # within-forecast concordance per ranker
-    for name, col in _RANKERS.items():
-        per = []
-        for u in judged:
-            c, n = _concordance(u[u[:, 0] == 1, col], u[u[:, 0] == 0, col])
-            if n:
-                per.append((c, n))
-        if per:
-            arr = np.array(per)
+    # within-forecast concordance per ranker, from forecasts with climb and sink
+    per = {name: [] for name in _RANKERS}
+    for u in judged:
+        pos, neg = u[u[:, 0] == 1], u[u[:, 0] == 0]
+        if len(pos) and len(neg):
+            for name, col in _RANKERS.items():
+                per[name].append(_concordance(pos[:, col], neg[:, col]))
+    for name in _RANKERS:
+        if per[name]:
+            arr = np.array(per[name])
             point = arr[:, 0].sum() / arr[:, 1].sum()
             lo, hi = _ci(lambda idx: arr[idx, 0].sum() / arr[idx, 1].sum(),
                          len(arr), boot, rng)
@@ -749,8 +745,9 @@ def _horizon_row(con: sqlite3.Connection, since: str, h: int, boot: int, rng) ->
 
     # pooled across forecasts (where + whether), Brier, base rate
     if judged:
-        per_fc = [u[:, :2] for u in judged]
-        allu = np.vstack(per_fc)
+        allu = np.vstack([u[:, :2] for u in judged])
+        per_fc = np.split(allu, np.cumsum([len(u) for u in judged[:-1]]))
+        judged.clear()                      # its other columns are done with
         labels, probs = allu[:, 0].astype(int), allu[:, 1]
         auc = _auc(labels, probs)
         lo, hi = _pooled_auc_ci(per_fc, min(boot, 300), rng)
