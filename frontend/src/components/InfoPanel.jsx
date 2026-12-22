@@ -3,6 +3,7 @@ import { useLang } from '../i18n/LanguageContext.jsx';
 import { GliderIcon } from './Icons.jsx';
 import { CLOUD_LOW_TOP_M, CLOUD_HIGH_TOP_M } from '../config.js';
 import { COLOURS } from './CloudLayer.jsx';
+import { RAMP_LOW, RAMP_HIGH } from '../services/thermalColor.js';
 
 /**
  * What the cloud layer is showing: the frame's time and age, a key to the three
@@ -175,7 +176,8 @@ export default function InfoPanel({
               label={t('thermalPeak')}
               tip={t('thermalPeakTip')}
               value={`${heatmapPct}%`}
-              valueClass={heatmapPct > 60 ? 'peak-high' : heatmapPct > 30 ? 'peak-mid' : 'peak-low'}
+              valueClass={heatmapPct > RAMP_HIGH * 100 ? 'peak-high'
+                : heatmapPct > RAMP_LOW * 100 ? 'peak-mid' : 'peak-low'}
             />
           )}
           {/* Which altitude the heatmap answers for. Shown because the two ways

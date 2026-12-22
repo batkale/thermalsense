@@ -158,7 +158,8 @@ async def test_a_22_column_model_keeps_serving_on_the_first_22_columns(tmp_path,
     assert m.is_loaded and m.model.n_features_in_ == 22
     wide = np.hstack([X[:200], np.random.default_rng(1).random((200, 8))])
     served = m._score_served(m.model, wide)
-    expected = old.predict_proba(X[:200])[:, 1] * m._terrain_multiplier(wide)
+    # The map adds hill position from the full row whatever the model's width.
+    expected, _ = tm.odds_line(old.predict_proba(X[:200])[:, 1], tm.hill_term(wide))
     assert np.allclose(served, expected)
     mean, std = m.predict(wide)                       # the /predict path does not raise
     assert len(mean) == 200

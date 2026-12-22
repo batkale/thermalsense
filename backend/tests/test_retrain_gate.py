@@ -184,18 +184,19 @@ def test_legacy_model_without_a_recorded_score_is_replaced(tmp_path, monkeypatch
     assert m.model is not legacy
 
 
-def test_served_score_includes_the_terrain_multiplier(tmp_path, monkeypatch):
+def test_served_score_includes_hill_position(tmp_path, monkeypatch):
     """
-    Production serves predict_proba x terrain_multiplier.  Scoring the bare
+    Production adds hill position to the model's log-odds.  Scoring the bare
     classifier would evaluate an artefact that is never served.
     """
     m = _prepare(tmp_path, monkeypatch)
     X = np.array(m._buffer_X)
+    X[:, tm._COL_HILL] = np.linspace(-200, 200, len(X))
 
     class _Stub:
         def predict_proba(self, f):
             return np.column_stack([np.zeros(len(f)), np.full(len(f), 0.5)])
 
     served = m._score_served(_Stub(), X)
-    assert np.allclose(served, 0.5 * m._terrain_multiplier(X))
-    assert not np.allclose(served, 0.5), "the multiplier must actually be applied"
+    assert np.allclose(np.log(served / (1 - served)), tm.hill_term(X))
+    assert not np.allclose(served, 0.5), "the hill term must actually be applied"

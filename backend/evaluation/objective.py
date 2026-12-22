@@ -31,7 +31,7 @@ import sys
 import numpy as np
 
 from pipeline.feature_engineering import FEATURE_COUNT
-from evaluation.evaluate import _COL_ALT_AGL, solar_column, _bare_model
+from evaluation.evaluate import _COL_ALT_AGL, _terrain_multiplier, solar_column
 from evaluation.holdout import group_ids, decision_ids
 from evaluation.metrics import grouped_auc, paired_delta_ci
 
@@ -174,11 +174,11 @@ def main() -> int:
         "varying+solar, ranker":       (Xs, varying_solar, True),
     }
 
-    terrain = _bare_model()._terrain_multiplier(X)
+    terrain = _terrain_multiplier(X)
     scores, rows = {}, []
     for name, (mat, cols, rank) in arms.items():
         raw = oof(mat, y, gfold, gscore, cols, rank, k=args.folds)
-        # Production multiplies the model's output by the terrain heuristic; a
+        # Production multiplied the model's output by this formula then; a
         # ranker's scores are unbounded, so scale them to [0,1] first or the
         # multiply would be meaningless.
         norm = (raw - raw.min()) / max(1e-9, raw.max() - raw.min())

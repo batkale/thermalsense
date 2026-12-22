@@ -202,9 +202,14 @@ def predict_deps(monkeypatch):
         return real_build(*a, **k)
 
     class _Model:
-        def predict(self, features):
+        is_loaded = False
+
+        def predict(self, features, site=None):
             n = features.shape[0]
             return np.full(n, 0.4), np.full(n, 0.1)
+
+        def calibrate(self, probs, std=None):
+            return np.asarray(probs, float), std
 
     monkeypatch.setattr(main, "fetch_meteo_features", meteo)
     monkeypatch.setattr(main, "fetch_elevation_grid", elev)

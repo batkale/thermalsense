@@ -7,9 +7,9 @@ from datetime import datetime, timezone
 
 from models.thermal_model import (
     ThermalModel, _centre_index, _plausible_coords, _above_thermal_base,
-    _THERMAL_BASE_MARGIN_M,
+    _THERMAL_BASE_MARGIN_M, HILL_WEIGHT, _COL_HILL, hill_term,
 )
-from pipeline.feature_engineering import build_feature_matrix, FEATURE_COUNT
+from pipeline.feature_engineering import build_feature_matrix, FEATURE_COUNT, HIRES_COUNT
 from config import GRID_RADIUS
 
 METEO = {
@@ -285,7 +285,8 @@ def test_predict_varies_across_terrain_without_a_model():
     """Physics fallback must produce a spatially varying field, not a flat one."""
     n = 20
     rng = np.random.default_rng(0)
-    feat = build_feature_matrix(METEO, rng.random((n, n)) * 500, dt=datetime.now(timezone.utc))
+    feat = build_feature_matrix(METEO, rng.random((n, n)) * 500, dt=datetime.now(timezone.utc),
+                                hires=rng.normal(scale=100, size=(n * n, HIRES_COUNT)))
     mean, std = ThermalModel().predict(feat)
     assert len(mean) == n * n
     assert max(mean) > min(mean)
@@ -293,11 +294,25 @@ def test_predict_varies_across_terrain_without_a_model():
     assert len(std) == n * n
 
 
-def test_terrain_multiplier_favours_south_facing_slopes():
-    m = ThermalModel()
-    feat = np.zeros((2, 21))
-    feat[:, 3] = 10.0        # equal slope
-    feat[0, 4] = 180.0       # south-facing
-    feat[1, 4] = 0.0         # north-facing
-    south, north = m._terrain_multiplier(feat)
-    assert south > north
+def test_hill_term_favours_high_ground_and_says_nothing_about_unknown_terrain():
+    X = np.full((5, FEATURE_COUNT), np.nan)
+    X[:, _COL_HILL] = [80.0, -80.0, 0.0, 320.0, np.nan]
+    assert np.allclose(hill_term(X), [HILL_WEIGHT, -HILL_WEIGHT, 0, 2 * HILL_WEIGHT, 0])
+    # A row from before the full-resolution columns has no hill position at all.
+    assert np.array_equal(hill_term(X[:, :22]), np.zeros(5))
+
+
+def test_past_flights_move_the_map_by_their_log_odds():
+    """Whatever the model says about the weather, the same record at a place
+    adds the same evidence, and none leaves the map as it was."""
+    feat = np.zeros((3, FEATURE_COUNT))
+    feat[:, 9], feat[:, 11] = 700.0, 600.0           # CAPE and sun for the fallback
+
+    def logit_mean(site):
+        p = np.array(ThermalModel().predict(feat, site)[0])
+        return np.log(p / (1 - p))
+
+    moved = logit_mean(np.array([0.5, 0.0, -0.5]))
+    assert moved[0] - moved[1] == pytest.approx(0.5, abs=1e-6)
+    assert moved[2] - moved[1] == pytest.approx(-0.5, abs=1e-6)
+    assert np.ptp(logit_mean(None)) < 1e-9

@@ -8,6 +8,7 @@ import secrets
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
 import asyncio, ctypes, json, logging, time
+import config
 import numpy as np
 from datetime import datetime, timezone, timedelta
 from data.ogn_client      import fetch_ogn_gliders, start_ogn_stream, fetch_glider_track, drain_beacon_buffers, beacon_cursor, is_thermal_evidence, flush_beacons, purge_old_beacons
@@ -16,9 +17,10 @@ from data.meteo_client    import fetch_meteo_features
 from data.landcover_client import fetch_landcover_fine
 from data.terrain_client  import fetch_elevation_grid, fetch_elevation_point, fetch_elevation_batch, snap_grid_centre, cached_elevation, coarse_lattice
 from pipeline.feature_engineering import build_feature_matrix
-from models.thermal_model import (ThermalModel, _MIN_SOLAR_GHI, _label_for,
+from models.thermal_model import (ThermalModel, _MIN_SOLAR_GHI, _label_for, hill_term, odds_line,
                                   _POSITIVE_MIN_VARIO, _NEGATIVE_MAX_VARIO)
 from models.xgb_thread import in_own_thread
+from data import calibration, site_history
 from data import forecast_ledger as ledger
 from data.ogn_client      import SOARING_AC_TYPES
 from config import (UPDATE_INTERVAL, WS_FRAME_INTERVAL, GRID_RES, GRID_RADIUS, CORS_ORIGINS, ADMIN_TOKEN,
@@ -235,6 +237,25 @@ async def _archive_job() -> None:
         log.warning(f"[archive] export failed: {exc}")
 
 
+async def _site_history_job() -> None:
+    """
+    Count newly archived days into the climbs-and-sinks record behind the map.
+
+    Also runs once at start, where it loads the seed the image ships into a new
+    volume and works through whatever the archive already holds.
+    """
+    try:
+        r = await asyncio.to_thread(
+            site_history.update, config.SITE_HISTORY_DB, config.ARCHIVE_DIR, SOARING_AC_TYPES,
+            _POSITIVE_MIN_VARIO, _NEGATIVE_MAX_VARIO, config.SITE_HISTORY_SEED,
+            config.SITE_HISTORY_BUDGET_S)
+        if r["days_seeded"] or r["days_added"]:
+            log.info(f"[history] +{r['days_added']} days ({r['days_seeded']} from the seed), "
+                     f"{r['days_left']} still to count")
+    except Exception as exc:
+        log.warning(f"[history] update failed: {exc}")
+
+
 async def _prior_index_job() -> None:
     """
     Fold newly complete hours into the climatology aggregate.
@@ -258,6 +279,7 @@ async def _prior_index_job() -> None:
 async def _purge_job() -> None:
     """Drop beacons past the retention window so the DB stops growing forever."""
     await _archive_job()
+    await _site_history_job()
     await _prior_index_job()
     try:
         # to_thread, not inline: the delete is a multi-million-row write and
@@ -331,15 +353,16 @@ async def _ledger_issue_job() -> None:
                         for t in clusters
                         if abs(t["lat"] - p["grid_lat"]) <= r and abs(t["lon"] - p["grid_lon"]) <= r
                     ]
-                    terr = getattr(model, "_terrain_multiplier", None)
-                    terr = terr(p["features"]) if terr else None
+                    # The same place on an average day: no model, no weather.
+                    place, _ = odds_line(0.5, hill_term(p["features"]) + p["site"])
 
-                    def _write(p=p, terr=terr, thermals=thermals, name=name,
+                    def _write(p=p, place=place, thermals=thermals, name=name,
                                lat=lat, lon=lon, h_min=h_min):
                         con = ledger.connect(LEDGER_DB_PATH)
                         try:
-                            return ledger.record_forecast(con, name, lat, lon, h_min, p, terr,
-                                                          version, thermals, GRID_RES)
+                            return ledger.record_forecast(con, name, lat, lon, h_min, p, place,
+                                                          version, thermals, GRID_RES,
+                                                          transform=ThermalModel.SERVED_TRANSFORM)
                         finally:
                             con.close()
                     await asyncio.to_thread(_write)
@@ -377,12 +400,33 @@ async def _ledger_prune_job() -> None:
         log.warning(f"[ledger] prune failed: {exc}")
 
 
+async def _calibration_job() -> None:
+    """Refit the percentages to what the ledger's forecasts turned out to be."""
+    global _last_calibration
+    try:
+        r = await asyncio.to_thread(
+            calibration.refit, LEDGER_DB_PATH, config.CALIBRATION_PATH,
+            model.SERVED_TRANSFORM, model.correction)
+        model.correction = (r["a"], r["b"])
+        _last_calibration = r
+        log.info(f"[percentages] {r}")
+    except Exception as exc:
+        log.warning(f"[percentages] refit failed: {exc}")
+
+
+_last_calibration: dict | None = None      # for /training/status
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     start_ogn_stream()
     _seed_data_dir()
     terrain_client.load_caches()
     await model.load()
+    model.correction = calibration.load(config.CALIBRATION_PATH, model.SERVED_TRANSFORM)
+    # Once, now.  None because the default skips a job that starts over a second
+    # late: a busy start would leave the first hour's maps without past flights.
+    scheduler.add_job(_site_history_job, id="site-history-start", misfire_grace_time=None)
     scheduler.add_job(
         _retrain_job, "interval", seconds=UPDATE_INTERVAL, id="retrain",
         misfire_grace_time=UPDATE_INTERVAL // 2,  # tolerate up to 150s lateness
@@ -418,6 +462,10 @@ async def lifespan(app: FastAPI):
         scheduler.add_job(
             _ledger_prune_job, CronTrigger(hour=3, minute=30, timezone="UTC"),
             id="ledger-prune", misfire_grace_time=3600, coalesce=True,
+        )
+        scheduler.add_job(
+            _calibration_job, CronTrigger(hour=3, minute=40, timezone="UTC"),
+            id="percentages", misfire_grace_time=3600, coalesce=True,
         )
     scheduler.start()
     yield
@@ -537,6 +585,12 @@ async def training_status():
             lambda: archive.stats(ARCHIVE_DIR) if archive.available()
             else {"error": "pyarrow not installed"}),
         "climatology": await section(_prior_stats),
+        # Past climbs and sinks per square, which the map adds to the model.
+        "site_history": await section(lambda: site_history.stats(config.SITE_HISTORY_DB)),
+        # The numbers behind the percentages, and the last nightly refit of
+        # them: "said" and "seen" are the mean forecast and the share climbing.
+        "percentages": {"a": model.correction[0], "b": model.correction[1],
+                        "last_refit": _last_calibration},
         "terrain_api": terrain_client.api_usage(),
         # Open-Meteo's 10,000 forecast calls a day are what now bounds how many
         # grids a cycle may sample, so the counter belongs next to the terrain one.
@@ -641,6 +695,15 @@ def _round_probs(values: list[float]) -> list[float]:
 _predict_sem = asyncio.Semaphore(PREDICT_CONCURRENCY)
 
 
+def _site_term(lat0: float, lon0: float, rows: int, cols: int) -> np.ndarray:
+    """Log-odds per cell from past flights; zeros if they cannot be read."""
+    try:
+        return site_history.grid_term(config.SITE_HISTORY_DB, lat0, lon0, GRID_RES, rows, cols)
+    except Exception as exc:
+        log.warning(f"[history] unreadable, map drawn without it: {exc}")
+        return np.zeros(rows * cols)
+
+
 async def compute_prediction(lat: float, lon: float, alt: int | float | None,
                              forecast_h: float) -> dict:
     """Everything /predict computes, before it is shaped for the wire.
@@ -693,6 +756,8 @@ async def compute_prediction(lat: float, lon: float, alt: int | float | None,
         hires=hires,
     )
     grid_rows, grid_cols = terrain.shape
+    site = await asyncio.to_thread(_site_term, grid_lat - radius, grid_lon - radius,
+                                   grid_rows, grid_cols)
     # In a thread, not inline: predict() runs _MC_SAMPLES synchronous passes
     # over the whole grid (~2M rows), which pins the event loop for ~0.5 s on
     # the deployed VM.  The app is pinned to --workers 1, so that stalls the
@@ -701,11 +766,17 @@ async def compute_prediction(lat: float, lon: float, alt: int | float | None,
     # does run alongside the loop rather than just deferring the block.  Not a
     # pool thread, where XGBoost would keep a copy of this map (in_own_thread).
     async with _predict_sem:
-        model_heatmap, heatmap_std = await in_own_thread(model.predict, features)
+        model_heatmap, heatmap_std = await in_own_thread(model.predict, features, site)
     live_gliders = await fetch_ogn_gliders()
     fusion_weight = live_fusion_weight(forecast_h)
     heatmap = _apply_ogn_fusion(model_heatmap, live_gliders, grid_lat, grid_lon,
                                 radius, grid_rows, grid_cols, weight=fusion_weight)
+    # Last, so it is a monotone map of the finished values and changes no
+    # ranking: the score turned into a percentage (ThermalModel.calibrate).  The
+    # fusion blobs are sized against the score, and are added before it.
+    correction = model.correction if model.is_loaded else None
+    heatmap, _ = model.calibrate(heatmap)
+    model_heatmap, heatmap_std = model.calibrate(model_heatmap, heatmap_std)
     # Below the training floor the model is answering a question it was
     # never shown.  _MIN_SOLAR_GHI drops these rows at collection precisely
     # because no thermal can form without surface heating, so every night
@@ -726,7 +797,8 @@ async def compute_prediction(lat: float, lon: float, alt: int | float | None,
         "rows": grid_rows, "cols": grid_cols,
         "terrain": terrain, "terrain_mean": terrain_mean,
         "alt_amsl": alt_amsl, "alt_source": "observer" if alt is not None else "default",
-        "features": features, "meteo": meteo, "meteo_fallback": meteo_fallback,
+        "features": features, "site": site, "correction": correction,
+        "meteo": meteo, "meteo_fallback": meteo_fallback,
         "heatmap": heatmap, "model_heatmap": model_heatmap, "heatmap_std": heatmap_std,
         "fusion_weight": fusion_weight, "live_gliders": live_gliders,
         "no_insolation": bool(no_insolation),

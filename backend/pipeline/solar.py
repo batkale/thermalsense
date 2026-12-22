@@ -4,8 +4,7 @@ Solar geometry: sun position and per-cell terrain illumination.
 The feature matrix already carries slope, aspect, hour and day-of-year, but
 never combines them, so a south-facing slope at 14:00 in August and a
 north-facing one look identical on the solar axis.  solar_ghi is a single
-point value replicated across every cell, which means the model's only route
-to spatial variation is the hand-tuned _terrain_multiplier in thermal_model.
+point value replicated across every cell.
 
 cos(incidence) is the physically correct per-cell quantity: the cosine of the
 angle between the sun vector and the terrain normal, i.e. the fraction of the
