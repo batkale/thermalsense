@@ -1033,13 +1033,17 @@ ledger does, by recording forecasts before their time and checking them after.
   Outcomes are a separate table. Only grids are pruned (`LEDGER_GRID_KEEP_DAYS`),
   never those of `supported` forecasts — they are the gallery.
 - **A `model_version` recorded before the fix of 22 Dec 2026 went live may be an
-  earlier model's.** The hash was cached on `id(clf)`, and Python gives a freed
-  object's id to a later one: with two refits between two runs (one skipped or
-  rejected) 60 of 60 were filed under the model hashed last, with four the same,
-  with one or three none (measured on Windows). The cache now compares the model
-  itself, held weakly. Those rows cannot be corrected, because the triggers
-  refuse updates, and they must keep refusing them. No status or score reads the
-  version; do not group older rows by it.
+  earlier model's.** Two causes. The hash was cached on `id(clf)`, and Python
+  gives a freed object's id to a later one: with two refits between two runs
+  (one skipped or rejected) 60 of 60 were filed under the model hashed last,
+  with four the same, with one or three none (measured on Windows). The cache
+  now compares the model itself, held weakly. The version was also read once
+  per run, so when a refit was promoted during one, the rest of that run was
+  filed under the model before; `_forecast_and_version` (`main.py`) now reads it
+  before and after each map, and draws the map again if the model changed under
+  it. Those rows cannot be corrected, because the triggers refuse updates, and
+  they must keep refusing them. No status or score reads the version; do not
+  group older rows by it.
 - **Read a single `supported` with care:** one climb lands in the top 20% by
   chance one time in five. The claim is the per-horizon summary, not examples.
 - **A window the hot DB has purged is read from the Parquet archive** (since

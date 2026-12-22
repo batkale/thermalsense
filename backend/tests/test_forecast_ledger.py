@@ -319,7 +319,7 @@ async def test_issue_job_records_one_forecast_per_horizon(monkeypatch):
 # --- the version a forecast is filed under --------------------------------------
 #
 # It cannot be corrected afterwards, and until 22 Dec 2026 it could be an earlier
-# model's: after two refits between runs.
+# model's: after two refits between runs, or one in the middle of a run.
 
 def _refit(seed):
     """A small model like no other seed's, put into service the way a promotion does."""
@@ -386,6 +386,37 @@ def test_models_that_cannot_be_hashed_do_not_share_a_name():
         m.model = type("NoBooster", (), {})()
         names.append(ledger.model_version(m))
     assert len(set(names)) == 5
+
+
+async def test_a_refit_in_the_middle_of_a_run_does_not_misfile_the_rest_of_it(monkeypatch):
+    """The version was read once, before the first map.  Here the model is
+    replaced while the second of four is being drawn."""
+    first, refit = _Fitted(0.05), _Fitted(0.95)
+    low, high = _version_of(first), _version_of(refit)
+    _patch_predict(monkeypatch, _REAL)
+    m, drawn = _serving(first), 0
+    draw = m.predict
+
+    def promoted_meanwhile(*args):
+        nonlocal drawn
+        out = draw(*args)
+        drawn += 1
+        if drawn == 2:
+            m.model = refit
+        return out
+
+    monkeypatch.setattr(m, "predict", promoted_meanwhile)
+    monkeypatch.setattr(main, "model", m)
+    monkeypatch.setattr(main, "LEDGER_FIXED_SITES", [("Inonu", 39.81, 30.14)])
+    monkeypatch.setattr(main, "LEDGER_HORIZONS_MIN", [60, 120, 180, 360])
+    await main._ledger_issue_job()
+
+    con = ledger.connect(main.LEDGER_DB_PATH)
+    rows = con.execute("SELECT horizon_min, peak, model_version FROM forecasts ORDER BY id").fetchall()
+    con.close()
+    # The map itself says which model drew it: the first one's is nearly empty.
+    assert [(h, v) for h, _, v in rows] == [(h, high if peak > 0.3 else low) for h, peak, _ in rows]
+    assert [v for _, _, v in rows] == [low, high, high, high]
 
 
 # --- the summary: the same numbers for far less work ----------------------------
