@@ -7,7 +7,7 @@ from typing import Annotated
 import secrets
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
-import asyncio, ctypes, json, logging
+import asyncio, ctypes, json, logging, time
 import numpy as np
 from datetime import datetime, timezone, timedelta
 from data.ogn_client      import fetch_ogn_gliders, start_ogn_stream, fetch_glider_track, drain_beacon_buffers, beacon_cursor, is_thermal_evidence, flush_beacons, purge_old_beacons
@@ -277,6 +277,25 @@ async def _purge_job() -> None:
 _ledger_lock = asyncio.Lock()
 
 
+async def _forecast_and_version(lat: float, lon: float, forecast_h: float) -> tuple[dict, str]:
+    """
+    A forecast, and the version of the model that drew it.
+
+    A refit can be promoted while a run is drawing its maps, or halfway through
+    one.  So the version is read before and after each map, and a map the model
+    changed under is drawn again.  Until 22 Dec 2026 it was read once per run,
+    and the rest of such a run was filed under the model before.
+    """
+    for _ in range(3):
+        # A new model is serialised whole to be hashed, and XGBoost keeps that
+        # copy for as long as the calling thread lives — on the event loop, for good.
+        version = await in_own_thread(ledger.model_version, model)
+        p = await compute_prediction(lat, lon, None, forecast_h)
+        if await in_own_thread(ledger.model_version, model) == version:
+            return p, version
+    raise RuntimeError("the model was replaced during every attempt")
+
+
 async def _ledger_issue_job() -> None:
     """Issue and record one forecast per site and horizon (see forecast_ledger).
 
@@ -296,9 +315,6 @@ async def _ledger_issue_job() -> None:
         sites = ledger.choose_sites(gliders, LEDGER_FIXED_SITES, LEDGER_DYNAMIC_SITES,
                                     LEDGER_MIN_AIRCRAFT, is_thermal_evidence)
         clusters = _cluster_circling(gliders)
-        # Serialises the whole booster, and XGBoost keeps that copy for as long
-        # as the calling thread lives — which, on the event loop, was for good.
-        version = await in_own_thread(ledger.model_version, model)
         written = night = failed = 0
         for name, lat, lon in sites:
             for h_min in LEDGER_HORIZONS_MIN:
@@ -308,7 +324,7 @@ async def _ledger_issue_job() -> None:
                     if m["solar_ghi"] < _MIN_SOLAR_GHI:
                         night += 1
                         continue
-                    p = await compute_prediction(lat, lon, None, fh)
+                    p, version = await _forecast_and_version(lat, lon, fh)
                     r = p["radius"]
                     thermals = [
                         {"lat": t["lat"], "lon": t["lon"], "count": t["count"]}
@@ -1056,10 +1072,33 @@ def _cluster_circling(gliders: list[dict], radius: float = 0.012) -> list[dict]:
     return clusters
 
 
+# The scorecard bootstraps every scored forecast in the window, and the ledger
+# only changes when the scoring job runs (every 15 min).  A public endpoint
+# that recomputes a month of forecasts per request would hand anyone a way to
+# keep both cores busy, so answers are kept for VERIFICATION_CACHE_S and one
+# computation runs at a time; a second request for the same window waits for
+# the first instead of starting its own.
+VERIFICATION_CACHE_S = 600
+_verification_cache: dict[float, tuple[float, dict]] = {}
+_verification_lock = asyncio.Lock()
+
+
 @app.get("/verification/summary")
 async def verification_summary(days: Annotated[float, Query(gt=0, le=365)] = 30):
     """Per-horizon scorecard of recorded forecasts against what gliders did."""
-    return await asyncio.to_thread(ledger.horizon_summary, LEDGER_DB_PATH, days)
+    key = round(days, 3)
+    hit = _verification_cache.get(key)
+    if hit and time.monotonic() - hit[0] < VERIFICATION_CACHE_S:
+        return hit[1]
+    async with _verification_lock:
+        hit = _verification_cache.get(key)
+        if hit and time.monotonic() - hit[0] < VERIFICATION_CACHE_S:
+            return hit[1]
+        out = await asyncio.to_thread(ledger.horizon_summary, LEDGER_DB_PATH, days)
+        if len(_verification_cache) > 16:
+            _verification_cache.clear()
+        _verification_cache[key] = (time.monotonic(), out)
+        return out
 
 
 @app.get("/verification/examples")
