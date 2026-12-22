@@ -673,7 +673,8 @@ _RANKERS = {"served": 1, "model": 2, "terrain": 3, "persistence": 4}
 _SUMMARY_PAGE = 500
 
 
-def _judged(con: sqlite3.Connection, since: str, horizon: int) -> tuple[dict, list, np.ndarray]:
+def _judged(con: sqlite3.Connection, since: str, horizon: int,
+            until: str = "9999") -> tuple[dict, list, np.ndarray]:
     """
     One horizon's scored forecasts, as the numbers the scorecard is made of:
     how many had each status, the units of every judged one (one array each:
@@ -692,8 +693,9 @@ def _judged(con: sqlite3.Connection, since: str, horizon: int) -> tuple[dict, li
             """SELECT f.target_at, f.id, o.status, o.metrics
                FROM forecasts f JOIN outcomes o ON o.forecast_id = f.id
                WHERE f.horizon_min = ? AND (f.target_at, f.id) > (?, ?)
+                 AND f.target_at <= ?
                ORDER BY f.target_at, f.id LIMIT ?""",
-            (horizon, *after, _SUMMARY_PAGE)).fetchall():
+            (horizon, *after, until, _SUMMARY_PAGE)).fetchall():
         after = rows[-1][:2]
         for _, _, status, metrics in rows:
             status_counts[status] = status_counts.get(status, 0) + 1
@@ -707,7 +709,8 @@ def _judged(con: sqlite3.Connection, since: str, horizon: int) -> tuple[dict, li
 
 
 def horizon_summary(ledger_path, days: float = 30, boot: int = 1000,
-                    now: datetime | None = None, seed: int = 0) -> dict:
+                    now: datetime | None = None, seed: int = 0,
+                    until: datetime | None = None) -> dict:
     """Per-horizon scorecard over the last `days` of scored forecasts.
 
     within_*  : pairwise score inside each forecast (does the map put climbs
@@ -719,27 +722,38 @@ def horizon_summary(ledger_path, days: float = 30, boot: int = 1000,
                 HOTSPOT_FRAC.
     Intervals are 95% bootstrap over forecasts, never over units, because the
     units of one forecast share its weather and are not independent.
+
+    `until` bounds the window above, inclusive: the daily score history asks
+    for one finished UTC day at a time.  Left out, nothing changes — `now` only
+    sets where the window starts, and `issued` keeps counting forecasts still
+    waiting for their target, as /verification/summary always has.
     """
     now = now or datetime.now(timezone.utc)
     since = _iso(now - timedelta(days=days))
+    until = _iso(until) if until is not None else "9999"
     rng = np.random.default_rng(seed)
     con = connect(ledger_path)
     try:
         horizons = [h for (h,) in con.execute(
             "SELECT DISTINCT horizon_min FROM forecasts WHERE target_at >= ? "
-            "ORDER BY horizon_min", (since,)).fetchall()]
+            "AND target_at <= ? ORDER BY horizon_min", (since, until)).fetchall()]
         return {"days": days, "rules_version": RULES_VERSION, "hotspot_frac": HOTSPOT_FRAC,
-                "horizons": [_horizon_row(con, since, h, boot, rng) for h in horizons]}
+                "horizons": [_horizon_row(con, since, h, boot, rng, until) for h in horizons]}
     finally:
         con.close()
 
 
-def _horizon_row(con: sqlite3.Connection, since: str, h: int, boot: int, rng) -> dict:
-    """One line of the scorecard; its arrays are gone before the next is read."""
-    status_counts, judged, tallies = _judged(con, since, h)
+def _horizon_row(con: sqlite3.Connection, since: str, h: int, boot: int, rng,
+                 until: str = "9999") -> dict:
+    """One line of the scorecard; its arrays are gone before the next is read.
+
+    `until` is the inclusive upper bound horizon_summary passes for a past
+    `now`; "9999" (any ISO time sorts below it) leaves the window open."""
+    status_counts, judged, tallies = _judged(con, since, h, until)
     # Counted after the outcomes were read, so scored can never exceed issued.
     issued = con.execute("SELECT COUNT(*) FROM forecasts WHERE horizon_min = ? "
-                         "AND target_at >= ?", (h, since)).fetchone()[0]
+                         "AND target_at >= ? AND target_at <= ?",
+                         (h, since, until)).fetchone()[0]
     row = {"horizon_min": h, "issued": issued, "scored": sum(status_counts.values()),
            "status": status_counts,
            "units_pos": int(tallies[:, 0].sum()),

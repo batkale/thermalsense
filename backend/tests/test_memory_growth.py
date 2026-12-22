@@ -17,7 +17,7 @@ import sys
 import threading
 import time
 import tracemalloc
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -31,6 +31,7 @@ from config import GRID_RADIUS, GRID_RES
 from data import forecast_ledger as ledger
 from data import meteo_client as mc
 from data import ogn_client as oc
+from models import score_history
 from models.xgb_thread import in_own_thread
 from pipeline.feature_engineering import FEATURE_COUNT
 
@@ -99,7 +100,8 @@ def _gateable_buffer(m):
 async def test_no_xgboost_call_runs_on_a_thread_that_stays(monkeypatch, booster_calls):
     """
     The whole life of a model: refitted and scored against the one in service,
-    served, recorded in the ledger, read for the status page.
+    served, recorded in the ledger, read for the status page, copied for the
+    daily score history and scored there the next day.
 
     The event loop's thread and asyncio's pool threads last as long as the app.
     Any of these calls made there keeps its result for good, once per model.
@@ -143,6 +145,32 @@ async def test_no_xgboost_call_runs_on_a_thread_that_stays(monkeypatch, booster_
     await main._ledger_issue_job()
     status = await main.training_status()
     assert status["model"]["benchmark_score"] is not None
+
+    # The daily score history: the copy taken the night before a day, beside a
+    # buffer that does not hold it yet, then that day scored by it.  29 May is
+    # day-of-year 149, the last of the 50 the buffer's groups cycle through.
+    day = date(2026, 5, 29)
+    full = (m._buffer_X, m._buffer_y)
+    keys = score_history._doy_keys(m._buffer_X)
+    m._buffer_X = [r for r, k in zip(full[0], keys) if k != score_history.doy_key(day)]
+    m._buffer_y = [v for v, k in zip(full[1], keys) if k != score_history.doy_key(day)]
+
+    def at(moment):
+        class Fixed(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return moment
+        monkeypatch.setattr(main, "datetime", Fixed)
+
+    at(datetime(2026, 5, 28, 23, 55, tzinfo=timezone.utc))
+    await main._score_snapshot_job()
+    m._buffer_X, m._buffer_y = full
+    at(datetime(2026, 5, 30, 3, 0, tzinfo=timezone.utc))
+    await main._score_history_job()
+    # A record, or the job failed and only logged it: a scorer or baseline
+    # renamed under it, as _terrain_multiplier was on 22 Dec 2026.
+    assert [r["day"] for r in score_history.read_history(main.SCORE_HISTORY_PATH)] \
+        == ["2026-05-29"]
 
     made = {name for name, _ in booster_calls}
     assert {"XGBoosterPredictFromDense", "XGBoosterSaveModelToBuffer",
