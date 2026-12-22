@@ -7,7 +7,7 @@ from typing import Annotated
 import secrets
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
-import asyncio, json, logging
+import asyncio, ctypes, json, logging
 import numpy as np
 from datetime import datetime, timezone, timedelta
 from data.ogn_client      import fetch_ogn_gliders, start_ogn_stream, fetch_glider_track, drain_beacon_buffers, beacon_cursor, is_thermal_evidence, flush_beacons, purge_old_beacons
@@ -18,6 +18,7 @@ from data.terrain_client  import fetch_elevation_grid, fetch_elevation_point, fe
 from pipeline.feature_engineering import build_feature_matrix
 from models.thermal_model import (ThermalModel, _MIN_SOLAR_GHI, _label_for,
                                   _POSITIVE_MIN_VARIO, _NEGATIVE_MAX_VARIO)
+from models.xgb_thread import in_own_thread
 from data import forecast_ledger as ledger
 from models import score_history
 from data.ogn_client      import SOARING_AC_TYPES
@@ -93,6 +94,66 @@ def _seed_data_dir() -> None:
 
 def _free_disk_gb() -> float:
     return shutil.disk_usage(DATA_DIR).free / 2**30
+
+
+class _Mallinfo2(ctypes.Structure):
+    _fields_ = [(k, ctypes.c_size_t) for k in (
+        "arena", "ordblks", "smblks", "hblks", "hblkhd",
+        "usmblks", "fsmblks", "uordblks", "fordblks", "keepcost")]
+
+
+def _heap_stats(libc=None) -> dict | None:
+    """
+    glibc's own account of the C heap, in MB; None where there is no glibc.
+
+    Tells the two ways anonymous memory grows apart, which rssanon cannot:
+    `in_use` rising means something is holding on to memory, `held_free` rising
+    means it was freed and the allocator kept it.  `mapped` is the blocks big
+    enough to have a mapping of their own (see MALLOC_MMAP_THRESHOLD_ in the
+    Dockerfile), which go straight back when freed.  Python's small objects are
+    in none of the three: they come from its own allocator.
+    """
+    try:
+        mallinfo2 = (libc or ctypes.CDLL(None)).mallinfo2     # all arenas; glibc >= 2.33
+    except (AttributeError, TypeError, OSError):
+        return None
+    mallinfo2.restype = _Mallinfo2
+    m = mallinfo2()
+    return {"in_use": round(m.uordblks / 2**20), "held_free": round(m.fordblks / 2**20),
+            "mapped": round(m.hblkhd / 2**20)}
+
+
+def _memory_stats(proc: str = "/proc/self/status", cg: Path = Path("/sys/fs/cgroup")) -> dict:
+    """
+    This process and its container against the cap, in MB, for /training/status.
+
+    The limits in config.py were sized from `free -m` and the kernel log over
+    ssh; this is the same reading without the ssh.  `anon` is what a leak
+    grows and cannot be reclaimed (the container has no swap); `file` is the
+    page cache the cgroup is charged for, mostly the beacon DB, which the
+    kernel drops first.  `refault_file` counts pages read back after being
+    dropped — what a tight cap costs.  Linux only; elsewhere an error.
+    """
+    mb = lambda b: round(int(b) / 2**20)
+    out: dict = {}
+    with open(proc) as f:
+        for line in f:
+            k, _, v = line.partition(":")
+            if k in ("VmRSS", "VmHWM", "RssAnon"):
+                out[k.lower()] = round(int(v.split()[0]) / 1024)
+    out["heap"] = _heap_stats()
+    if (cg / "memory.current").exists():
+        cur = (cg / "memory.current").read_text().strip()
+        cap = (cg / "memory.max").read_text().strip()
+        stat = dict(l.split() for l in (cg / "memory.stat").read_text().splitlines())
+        events = dict(l.split() for l in (cg / "memory.events").read_text().splitlines())
+        out["cgroup"] = {
+            "current": mb(cur), "max": None if cap == "max" else mb(cap),
+            "anon": mb(stat.get("anon", 0)), "file": mb(stat.get("file", 0)),
+            "refault_file": int(stat.get("workingset_refault_file", 0)),
+            "at_max": int(events.get("max", 0)), "oom_kill": int(events.get("oom_kill", 0)),
+        }
+    return out
 
 
 # Two rounds, then stop and escalate.  Each round is a multi-million-row delete
@@ -238,7 +299,9 @@ async def _ledger_issue_job() -> None:
         sites = ledger.choose_sites(gliders, LEDGER_FIXED_SITES, LEDGER_DYNAMIC_SITES,
                                     LEDGER_MIN_AIRCRAFT, is_thermal_evidence)
         clusters = _cluster_circling(gliders)
-        version = ledger.model_version(model)
+        # Serialises the whole booster, and XGBoost keeps that copy for as long
+        # as the calling thread lives — which, on the event loop, was for good.
+        version = await in_own_thread(ledger.model_version, model)
         written = night = failed = 0
         for name, lat, lon in sites:
             for h_min in LEDGER_HORIZONS_MIN:
@@ -279,7 +342,7 @@ async def _ledger_score_job() -> None:
     try:
         res = await asyncio.to_thread(
             ledger.score_due, LEDGER_DB_PATH, DB_PATH, SOARING_AC_TYPES, _label_for,
-            _POSITIVE_MIN_VARIO, _NEGATIVE_MAX_VARIO)
+            _POSITIVE_MIN_VARIO, _NEGATIVE_MAX_VARIO, archive_root=ARCHIVE_DIR)
         if res.get("scored"):
             log.info(f"[ledger] scored {res}")
     except Exception as exc:
@@ -316,9 +379,10 @@ async def _score_snapshot_job() -> None:
     day = (now + timedelta(hours=1)).date()
     rows, labels = list(model._buffer_X), list(model._buffer_y)
     try:
-        meta = await asyncio.to_thread(
+        # Its own thread: saving and reading the stored score are booster calls.
+        meta = await in_own_thread(
             score_history.take_snapshot, clf, rows, labels, day, SCORE_SNAPSHOT_DIR,
-            SCORE_SNAPSHOT_KEEP_DAYS, model._saved_bench_score(), now)
+            SCORE_SNAPSHOT_KEEP_DAYS, now)
         log.info(f"[score] snapshot for {day}: {meta['width']}-column model beside "
                  f"{meta['rows']} rows over {meta['days']} days")
     except Exception as exc:
@@ -339,7 +403,7 @@ async def _score_history_job() -> None:
         rows, labels = list(model._buffer_X), list(model._buffer_y)
     today = datetime.now(timezone.utc).date()
     try:
-        recs = await asyncio.to_thread(
+        recs = await in_own_thread(
             score_history.run_daily, rows, labels, today, SCORE_SNAPSHOT_DIR,
             SCORE_HISTORY_PATH, model._score_served, model._terrain_multiplier,
             SCORE_COMPARE_DAYS, _ledger_day if ENABLE_FORECAST_LEDGER else None,
@@ -517,16 +581,20 @@ async def training_status():
             # nobody can see the work of is indistinguishable from one that
             # is dropping the whole feed.
             "implausible": ogn_client.gate_stats(),
+            "in_memory": ogn_client.in_memory(),
         },
         "model": {
             "loaded": model.is_loaded,
-            "benchmark_score": model._saved_bench_score(),
+            "benchmark_score": await in_own_thread(model._saved_bench_score),
             "last_fit": model.last_fit,
             "retrain_interval_s": UPDATE_INTERVAL,
             "full_resolution_terrain": model.hires_status(),
         },
         "buffer": await section(model.training_summary),
         "last_seed": model.last_seed,
+        # The one-time Türkiye catch-up (PRIORITY_CATCHUP_DAYS): pending, or
+        # what it found and added.  last_seed is overwritten by the next run.
+        "priority_catchup": await section(_priority_catchup_status),
         "archive": await section(
             lambda: archive.stats(ARCHIVE_DIR) if archive.available()
             else {"error": "pyarrow not installed"}),
@@ -534,11 +602,14 @@ async def training_status():
         "terrain_api": terrain_client.api_usage(),
         # Open-Meteo's 10,000 forecast calls a day are what now bounds how many
         # grids a cycle may sample, so the counter belongs next to the terrain one.
-        "meteo_api": meteo_client.live_usage(),
+        "meteo_api": {**meteo_client.live_usage(), "cached": meteo_client.cache_status()},
         # Which source is carrying terrain and today's work on each.  With
         # Copernicus primary, the API figure above is only the fallback traffic.
         "terrain": terrain_client.source_usage(),
+        # Off by default (ENABLE_LANDCOVER); empty then, but the bound shows.
+        "landcover": landcover_client.cache_status(),
         "disk_free_gb": round(await asyncio.to_thread(_free_disk_gb), 1),
+        "memory_mb": await section(_memory_stats),
     }
 
 @app.get("/training/history")
@@ -697,14 +768,15 @@ async def compute_prediction(lat: float, lon: float, alt: int | float | None,
         hires=hires,
     )
     grid_rows, grid_cols = terrain.shape
-    # to_thread, not inline: predict() runs _MC_SAMPLES synchronous passes
+    # In a thread, not inline: predict() runs _MC_SAMPLES synchronous passes
     # over the whole grid (~2M rows), which pins the event loop for ~0.5 s on
     # the deployed VM.  The app is pinned to --workers 1, so that stalls the
     # /ws/live frames, /healthz and every other request behind it.  XGBoost
     # releases the GIL inside its OpenMP section, so a worker thread really
-    # does run alongside the loop rather than just deferring the block.
+    # does run alongside the loop rather than just deferring the block.  Not a
+    # pool thread, where XGBoost would keep a copy of this map (in_own_thread).
     async with _predict_sem:
-        model_heatmap, heatmap_std = await asyncio.to_thread(model.predict, features)
+        model_heatmap, heatmap_std = await in_own_thread(model.predict, features)
     live_gliders = await fetch_ogn_gliders()
     fusion_weight = live_fusion_weight(forecast_h)
     heatmap = _apply_ogn_fusion(model_heatmap, live_gliders, grid_lat, grid_lon,
@@ -1113,6 +1185,35 @@ async def point_elevation(lat: float, lon: float):
     return {"elevation": elev}
 
 
+@app.get("/terrain/relief")
+async def terrain_relief(lat: Annotated[float, Query(ge=-90, le=90)],
+                         lon: Annotated[float, Query(ge=-180, le=180)]):
+    """
+    The real relief of the patch /predict scans at (lat, lon), for the map's 3D view.
+
+    Same snapped centre and radius as the heatmap, sampled every RELIEF_STEP
+    (~100 m) rather than at the 121 points the model's original columns read,
+    because a surface built from those is a set of kilometre-wide planes.
+    Row-major from the south-west corner, both edges included, like heatmap.
+    source is "copernicus" (each point at its own GLO-30 pixel) or "lattice"
+    (the interpolated grid the model reads, when Copernicus is unavailable);
+    filled counts points with no Copernicus tile taken from the lattice.
+    Display only — nothing trains on it.  503 when neither source answers, and
+    the client then draws the samples /predict already sent.
+    """
+    out = await terrain_client.fetch_relief_grid(lat, lon)
+    if out is None:
+        raise HTTPException(status_code=503, detail="terrain unavailable")
+    elev, source, filled = out
+    grid_lat, grid_lon = snap_grid_centre(lat, lon)
+    return {
+        "grid_lat": grid_lat, "grid_lon": grid_lon, "radius": GRID_RADIUS,
+        "rows": int(elev.shape[0]), "cols": int(elev.shape[1]),
+        "elevation": np.rint(elev).astype(int).ravel().tolist(),
+        "source": source, "filled": filled,
+    }
+
+
 @app.get("/ogn/track/{glider_id}")
 async def glider_track(glider_id: str):
     """Return the last 8 hours of positions for a single glider."""
@@ -1195,10 +1296,12 @@ async def trigger_train(background_tasks: BackgroundTasks):
 
 
 async def _seed_job(days_back: float | None, limit: int, reset: bool = False,
-                    priority_only: bool = False) -> None:
+                    priority_only: bool = False, include_priority: bool = True) -> dict | None:
+    """Run one seed and fit on it.  Returns its result, or None if it timed out
+    or raised -- the one-time Türkiye catch-up records which."""
     async with _training_lock:
         log.info(f"[seed] starting — days_back={days_back}, limit={limit}, reset={reset}, "
-                 f"priority_only={priority_only}")
+                 f"priority_only={priority_only}, include_priority={include_priority}")
         try:
             # Terrain is the bottleneck: ~1 unique 0.1-degree cell per beacon at the
             # SRTM API's 1 req/s cap, so a few thousand beacons runs well past an
@@ -1206,21 +1309,22 @@ async def _seed_job(days_back: float | None, limit: int, reset: bool = False,
             # generous — it is a background job with a lock, not a request.
             result = await asyncio.wait_for(
                 model.seed_from_history(days_back=days_back, limit=limit, reset=reset,
-                                        priority_only=priority_only),
+                                        priority_only=priority_only,
+                                        include_priority=include_priority),
                 timeout=SEED_TIMEOUT,
             )
         except asyncio.TimeoutError:
             log.warning(f"[seed] timed out after {SEED_TIMEOUT}s — nothing saved")
-            return
+            return None
         except Exception as exc:
             log.error(f"[seed] failed: {exc}")
-            return
+            return None
 
         # seed_from_history swallows per-beacon errors, so a run can "succeed"
         # having added nothing at all.  Surface that instead of fitting on nothing.
         if not result or result.get("added", 0) == 0:
             log.error(f"[seed] added no samples — not fitting. result={result}")
-            return
+            return result
         log.info(f"[seed] {result}")
         # Kept for /training/status: a nightly job nobody can see the result of
         # is indistinguishable from one that is not running.
@@ -1234,6 +1338,44 @@ async def _seed_job(days_back: float | None, limit: int, reset: bool = False,
             await model.retrain()
         except Exception as exc:
             log.error(f"[seed] post-seed retrain failed: {exc}")
+        return result
+
+
+def _priority_catchup_status() -> dict:
+    """The one-time Türkiye catch-up: not yet run, or what it did."""
+    import config as _cfg
+    marker = Path(_cfg.PRIORITY_CATCHUP_MARKER)
+    if not marker.exists():
+        return {"done": False, "runs": "with the next nightly seed, 02:00 UTC"}
+    return {"done": True, **json.loads(marker.read_text(encoding="utf-8"))}
+
+
+async def _priority_catchup_once() -> bool:
+    """
+    Take every Türkiye row still on disk, once (see PRIORITY_CATCHUP_DAYS).
+
+    Returns True when it ran tonight, so the ordinary seed that follows skips
+    the box.  The marker is written whatever the outcome -- a run that failed
+    halfway may already have added rows, and running it again would add them
+    twice -- and /training/status shows it.
+    """
+    import config as _cfg
+    marker = Path(_cfg.PRIORITY_CATCHUP_MARKER)
+    if marker.exists():
+        return False
+    log.info(f"[seed] one-time Türkiye catch-up over {_cfg.PRIORITY_CATCHUP_DAYS:g} days")
+    result = await _seed_job(days_back=_cfg.PRIORITY_CATCHUP_DAYS, limit=0,
+                             reset=False, priority_only=True)
+    record = {"at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+              "days_back": _cfg.PRIORITY_CATCHUP_DAYS,
+              "outcome": "completed" if result is not None else "failed or timed out",
+              **(result or {})}
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    tmp = marker.with_name(marker.name + ".tmp")
+    tmp.write_text(json.dumps(record, indent=1, default=str), encoding="utf-8")
+    tmp.replace(marker)
+    log.info(f"[seed] Türkiye catch-up recorded: {record}")
+    return True
 
 
 async def _nightly_seed_job() -> None:
@@ -1251,7 +1393,9 @@ async def _nightly_seed_job() -> None:
     when no European daylight sampling is competing for the meteo allowance.
     """
     log.info("[seed] nightly run starting")
-    await _seed_job(days_back=1, limit=NIGHTLY_SEED_LIMIT, reset=False)
+    caught_up = await _priority_catchup_once()
+    await _seed_job(days_back=1, limit=NIGHTLY_SEED_LIMIT, reset=False,
+                    include_priority=not caught_up)
 
 
 @app.post("/seed", dependencies=[Depends(_require_admin)])

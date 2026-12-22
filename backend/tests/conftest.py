@@ -38,6 +38,14 @@ def _terrain_cache_in_tmp(tmp_path, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _landcover_cache_in_tmp(tmp_path, monkeypatch):
+    """The land-cover grid cache, on disk and in memory, likewise per test."""
+    from data import landcover_client as lc
+    monkeypatch.setattr(lc, "_CACHE_DIR", tmp_path / lc._CACHE_DIR.name)
+    monkeypatch.setattr(lc, "_grid_cache", {})
+
+
+@pytest.fixture(autouse=True)
 def _model_files_in_tmp(tmp_path, monkeypatch):
     """
     Point every model and buffer write at the test's own tmp_path.
@@ -96,6 +104,7 @@ def _meteo_offline(tmp_path, monkeypatch):
     monkeypatch.setattr(mc, "_get_client", _offline)
     monkeypatch.setattr(mc, "_hist_path", lambda: tmp_path / "meteo_historical.jsonl")
     monkeypatch.setattr(mc, "_hist_cache", {})
+    monkeypatch.setattr(mc, "_hist_where", {})
     monkeypatch.setattr(mc, "_hist_pending", [])
     monkeypatch.setattr(mc, "_hist_loaded", False)
 
@@ -105,6 +114,14 @@ def _todo_in_tmp(tmp_path, monkeypatch):
     """And the shared to-do list: a test save must never replace the team's list."""
     import config
     monkeypatch.setattr(config, "TODO_PATH", tmp_path / "todo.json")
+
+
+@pytest.fixture(autouse=True)
+def _catchup_marker_in_tmp(tmp_path, monkeypatch):
+    """And the one-time Türkiye catch-up's marker: a test that runs the nightly
+    job must not mark the real catch-up as done, or it would never run."""
+    import config
+    monkeypatch.setattr(config, "PRIORITY_CATCHUP_MARKER", tmp_path / "priority_catchup.json")
 
 
 @pytest.fixture(autouse=True)

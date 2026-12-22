@@ -57,10 +57,35 @@ TERRAIN_SOURCE    = os.getenv("TERRAIN_SOURCE", "copernicus").strip().lower()
 TERRAIN_GRID_CACHE  = int(os.getenv("TERRAIN_GRID_CACHE", "64"))
 TERRAIN_POINT_CACHE = int(os.getenv("TERRAIN_POINT_CACHE", "200000"))
 # Full-resolution terrain columns (pipeline/hires_terrain.py) per grid centre:
-# 201 x 201 x 8 float32 = 1.3 MB each, so 16 is ~21 MB.  Memory only — a grid is
-# rebuilt from the Copernicus blocks (dem_client's LRU) in well under a second,
+# 201 x 201 x 8 float32 = 1.3 MB each, so 64 is ~83 MB.  Memory only — a grid is
+# rebuilt from the Copernicus blocks (dem_client's LRU) in 0.3-0.9 s of CPU,
 # and keeping one on disk per centre would be ~2 GB a day at ~2,900 new centres.
-TERRAIN_HIRES_CACHE = int(os.getenv("TERRAIN_HIRES_CACHE", "16"))
+#
+# 16 until 23 Nov 2026, sized for the 1 GiB box.  The live sampler visits up to
+# 60 grids a cycle, so 16 was emptied every five minutes and every grid was
+# rebuilt every cycle.  Replaying three archive days through the sampler and
+# the ledger (21 Sep, 4 Oct, 5 Nov): 64 rebuilds 34-43% fewer grids than 16;
+# 128 only 4-9% fewer again, for another 83 MB.
+TERRAIN_HIRES_CACHE = int(os.getenv("TERRAIN_HIRES_CACHE", "64"))
+# Compressed Copernicus blocks kept in memory, in MB (dem_client._raw).  A block
+# is ~2.2 MB as served and 4.2 MB decoded; decoding one again costs ~18 ms,
+# downloading it again ~0.4 s.  Measured 23 Nov 2026: the node had downloaded
+# 15,716 blocks (31 GB) by 19:37 UTC, because the decoded LRU of 8 holds less
+# than one cycle's worth — a busy day's sites touch ~100-170 blocks, and every
+# five minutes the sampler came back to the same ones.  Replaying the same
+# three days (evaluation/cache_replay.py): 384 MB (~170 blocks) downloads
+# 84-89% fewer; 256 decoded blocks would have needed 1 GB for 88-91%.
+DEM_RAW_CACHE_MB = int(os.getenv("DEM_RAW_CACHE_MB", "384"))
+# Relief grids for the map's 3D view (terrain_client.fetch_relief_grid): the
+# scan patch read from Copernicus every RELIEF_STEP degrees, 101 x 101 float32
+# = 40 KB each, so 32 is ~1.3 MB.  Display only: nothing trains on them.
+RELIEF_STEP           = 0.001
+TERRAIN_RELIEF_CACHE  = int(os.getenv("TERRAIN_RELIEF_CACHE", "32"))
+# Land-cover (heat, albedo) stacks per grid centre (landcover_client), on the
+# coarse terrain lattice: 2 x 11 x 11 float64, ~2 KB each, so 256 is ~0.5 MB.
+# Unbounded, ~2,900 new centres a day would add ~6 MB a day for as long as the
+# process lived.  A miss reads one small .npy from disk.
+LANDCOVER_GRID_CACHE = int(os.getenv("LANDCOVER_GRID_CACHE", "256"))
 # How long one retrain cycle may spend filling the full-resolution columns into
 # buffer rows collected before they existed.  Fits wait until it is done, so the
 # first wider model is judged on complete rows; ~33k rows take a few cycles.
@@ -274,6 +299,18 @@ NIGHTLY_SEED_LIMIT = int(os.getenv("NIGHTLY_SEED_LIMIT", "2000"))
 # test pins the two together so the slice the scores report is the one fed.
 PRIORITY_BBOX = (35.8, 42.2, 25.6, 44.9)      # lat_min, lat_max, lon_min, lon_max
 PRIORITY_SEED_LIMIT = int(os.getenv("PRIORITY_SEED_LIMIT", "2000"))
+
+# One-time Türkiye catch-up (since 27 Nov 2026).  The rows earlier worldwide
+# seeds sampled past are still on disk, and the manual
+# POST /seed?priority_only=true that would take them needs someone to send the
+# admin key from a shell -- it never got sent.  So the first nightly seed after
+# this shipped takes them itself: every labelable row in the box over
+# PRIORITY_CATCHUP_DAYS (hot DB and archive; the archive began 21 Oct 2026),
+# and that night's ordinary seed skips the box so nothing is taken twice.  The
+# marker records the result and makes it once only, whatever the outcome: a
+# second pass would add the same rows again.  Delete it to run it again.
+PRIORITY_CATCHUP_DAYS = float(os.getenv("PRIORITY_CATCHUP_DAYS", "60"))
+PRIORITY_CATCHUP_MARKER = DATA_DIR / "data" / "priority_catchup.json"
 
 # Wall-clock ceiling for one seed run.  The live sampler has had
 # SAMPLE_TIME_BUDGET_S since the quota work; the seed had no deadline at all,

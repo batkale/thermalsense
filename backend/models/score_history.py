@@ -20,8 +20,12 @@ So the question is asked forward, one finished day at a time:
 
 Groups are ``decision_ids`` — one hour, one 0.5° area — the unit one heatmap
 ranks over, and the unit the headline offline numbers in CLAUDE.md use.
-Scoring is ``ThermalModel._score_served``: model output times the terrain
-multiplier, exactly what /predict serves.
+Scoring is ``ThermalModel._score_served``, exactly what the gate scores, on
+the rows ``_fit_rows`` lets a fit train on.
+
+Every function here that touches a booster (``take_snapshot``, ``score_day``,
+``run_daily``) is called through ``in_own_thread`` by main.py: XGBoost keeps
+its last result per (thread, model) until the thread ends.
 
 The day of a row is recovered from its day-of-year columns; the year is not.
 Once the buffer spans more than a year, a copy may already have trained on the
@@ -43,11 +47,10 @@ import numpy as np
 
 from evaluation.holdout import _decode_cyclic, decision_ids
 from evaluation.metrics import bootstrap_ci, grouped_auc, paired_delta_ci
-from models.thermal_model import _MIN_SAMPLE_AGL
+from models.thermal_model import _BENCH_ATTR, _fit_rows
 from pipeline.feature_engineering import _cyclic
 
 _COL_DOY_SIN, _COL_DOY_COS = 17, 18
-_COL_AGL = 21
 _N_BOOT = 1000
 
 # Score a missed day late, up to this far back: the copy for a day never saw
@@ -93,15 +96,25 @@ def _write_json_atomic(path: Path, obj) -> None:
     os.replace(tmp, path)
 
 
+def _bench_score(clf) -> float | None:
+    """The gate's score stored inside this model, if it earned one."""
+    try:
+        raw = clf.get_booster().attr(_BENCH_ATTR)
+        return float(raw) if raw is not None else None
+    except Exception:
+        return None
+
+
 def take_snapshot(clf, rows: Sequence[np.ndarray], labels: Sequence[int], day: date,
-                  snapshot_dir: Path, keep_days: int, bench_score: float | None = None,
+                  snapshot_dir: Path, keep_days: int,
                   now: datetime | None = None) -> dict:
     """
     Save the serving model as the copy that will be scored on `day`.
 
     Called before `day` starts, so nothing the model was fitted on can come
     from it.  `rows` is the buffer beside it; only its size and its
-    day-of-year histogram are kept.
+    day-of-year histogram are kept.  The benchmark score is read from `clf`
+    itself, not from whatever model is serving by the time this runs.
     """
     snapshot_dir = Path(snapshot_dir)
     snapshot_dir.mkdir(parents=True, exist_ok=True)
@@ -120,7 +133,7 @@ def take_snapshot(clf, rows: Sequence[np.ndarray], labels: Sequence[int], day: d
         "positives": int(np.sum(labels)) if len(labels) else 0,
         "days": int(len(keys)),
         "width": getattr(clf, "n_features_in_", None),
-        "bench_score": bench_score,
+        "bench_score": _bench_score(clf),
         "doy_rows": {str(int(k)): int(c) for k, c in zip(keys, counts)},
     }
     _write_json_atomic(_meta_path(snapshot_dir, day), meta)
@@ -184,15 +197,15 @@ def _r(x) -> float | None:
 
 def score_day(rows: Sequence[np.ndarray], labels: Sequence[int], day: date,
               snapshot_dir: Path, scorer: Callable, terrain: Callable,
-              compare_days: Sequence[int] = (7, 28), min_agl: float = _MIN_SAMPLE_AGL,
+              compare_days: Sequence[int] = (7, 28),
               threads: int = 1, n_boot: int = _N_BOOT,
               now: datetime | None = None) -> dict:
     """
     Score `day` with the copy taken before it, and against older copies.
 
     scorer(clf, X) and terrain(X) are ThermalModel._score_served and
-    ._terrain_multiplier.  The AGL floor is the one fit_and_gate applies, so
-    the rows judged are the kind the model is trained on.
+    ._terrain_multiplier.  Rows are masked by `_fit_rows`, as fit_and_gate
+    masks them, so the rows judged are the kind the model is trained on.
     """
     key = doy_key(day)
     keys = _doy_keys(rows)
@@ -200,7 +213,7 @@ def score_day(rows: Sequence[np.ndarray], labels: Sequence[int], day: date,
     X = np.array([rows[i] for i in idx]) if idx.size else np.zeros((0, 1))
     y = np.array([labels[i] for i in idx], dtype=int)
     if len(y):
-        keep = X[:, _COL_AGL] >= min_agl
+        keep = _fit_rows(X)
         X, y = X[keep], y[keep]
 
     rec = {"day": day.isoformat(),

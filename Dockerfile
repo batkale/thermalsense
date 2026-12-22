@@ -31,6 +31,22 @@ RUN pip install --no-cache-dir -r requirements.txt
 COPY backend/ ./
 COPY --from=frontend /build/dist /app/frontend/dist
 
+# How the C allocator hands memory back.  Left alone, glibc raises the size above
+# which a block gets a mapping of its own each time it frees a larger one, up to
+# 32 MB, and gives heap memory back only once twice that is free at the end of a
+# heap.  The arrays here are below that (~10 MB a feature matrix, ~2 MB a DEM
+# block), so they end up in the heaps, and what is freed behind a longer-lived
+# block stays with the process.  Setting either threshold stops the drift; these
+# are glibc's own starting values.  Two heaps, not up to eight per core, for the
+# same reason.  The trailing underscores belong to the names: without them the
+# setting is ignored, silently.  Whether it works shows in /training/status,
+# memory_mb.heap.held_free.
+#
+# After the pip install, so that a change here does not reinstall anything.
+ENV MALLOC_ARENA_MAX=2 \
+    MALLOC_MMAP_THRESHOLD_=131072 \
+    MALLOC_TRIM_THRESHOLD_=131072
+
 # Writable state lives here — mount a volume at /data so the trained model,
 # training buffer and beacon history survive redeploys.
 ENV THERMALSENSE_DATA_DIR=/data \

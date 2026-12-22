@@ -24,16 +24,21 @@ D = date(2026, 11, 19)
 
 
 def _rows(day, n=600, seed=0, signal=True, agl=500.0):
-    """Rows built on `day`: three 0.5° cells, flying hours, labels on column 5."""
+    """Rows built on `day`: three 0.5° cells, flying hours, labels on column 8.
+
+    Weather a fit would keep: 20 degC at 30% humidity under a 3 km layer puts
+    the thermal top near 2.3 km, well above `agl`, so `_fit_rows` masks only
+    by the ground floor."""
     rng = np.random.default_rng(seed)
     X = rng.random((n, FEATURE_COUNT))
     X[:, 17], X[:, 18] = _cyclic(day.timetuple().tm_yday, 365)
     X[:, 15], X[:, 16] = _cyclic(rng.integers(9, 17, n), 24)
     X[:, 0] = 46.0 + rng.integers(0, 3, n) * 0.5
     X[:, 1] = 10.0
+    X[:, 5], X[:, 6], X[:, 19] = 20.0, 0.3, 3000.0
     X[:, 21] = agl
     if signal:
-        y = (rng.random(n) < 1 / (1 + np.exp(-(X[:, 5] - 0.5) * 12))).astype(int)
+        y = (rng.random(n) < 1 / (1 + np.exp(-(X[:, 8] - 0.5) * 12))).astype(int)
     else:
         y = rng.integers(0, 2, n)
     return list(X), list(y)

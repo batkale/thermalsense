@@ -32,7 +32,8 @@ The cycle
    * ``unverifiable``  not enough soaring traffic to say either way
    * ``excluded``      the forecast or the observation is not fit to judge:
                        synthetic weather, a feed outage, or the beacons for the
-                       window are no longer in the hot DB
+                       window are in neither the hot DB nor the Parquet archive
+                       (a window the hot DB has purged is read from the archive)
 
    Nobody flying somewhere is not evidence of no thermal, which is why
    ``unverifiable`` exists and why it is reported, not dropped.
@@ -67,6 +68,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import numpy as np
+
+from data import archive
 
 log = logging.getLogger(__name__)
 
@@ -415,13 +418,44 @@ def _fc_dict(row) -> dict:
     return d
 
 
+def _archive_observations(archive_root, windows: dict[str, tuple[datetime, datetime]],
+                          soaring_types, pos_min_vario: float, neg_max_vario: float,
+                          ) -> dict[str, tuple[bool, list[tuple]] | None]:
+    """(alive, beacons) per target from the Parquet archive; None if unreadable.
+
+    Grouped by the target's UTC day, so a backlog after an outage reads each
+    day once and holds one day's labelable beacons at a time.
+    """
+    by_day: dict = {}
+    for target, w in windows.items():
+        by_day.setdefault(w[0].astimezone(timezone.utc).date(), []).append(target)
+    out: dict[str, tuple[bool, list[tuple]] | None] = {}
+    for day, targets in sorted(by_day.items()):
+        try:
+            res = archive.window_beacons(archive_root, [windows[t] for t in targets],
+                                         soaring_types, pos_min_vario, neg_max_vario)
+            out.update(zip(targets, res))
+        except Exception as exc:
+            log.warning(f"[ledger] archive unreadable for {day}: {exc}")
+            out.update((t, None) for t in targets)
+    return out
+
+
 def score_due(ledger_path, beacon_db_path, soaring_types, label_for,
               pos_min_vario: float, neg_max_vario: float,
-              now: datetime | None = None, limit: int = 500) -> dict:
+              now: datetime | None = None, limit: int = 500,
+              archive_root=None) -> dict:
     """Score every forecast whose window has closed.  Sync: run in a thread.
 
     Forecasts sharing a target time share one beacon query, so the hot DB is
     read once per window rather than once per site and horizon.
+
+    A window the hot DB no longer holds is read from the Parquet archive at
+    `archive_root` when every day it touches is archived, so a forecast left
+    unscored past the retention window (the app down, the job behind) is still
+    judged.  Only a window neither holds is `no_observation_data`.  A window
+    the archive cannot read is `archive_unreadable`, final like every outcome:
+    left unscored it would come back first in every batch and hold up the rest.
     """
     now = now or datetime.now(timezone.utc)
     closed_before = _iso(now - timedelta(minutes=MATCH_WINDOW_MIN + SETTLE_MIN))
@@ -447,16 +481,46 @@ def score_due(ledger_path, beacon_db_path, soaring_types, label_for,
             bcon = sqlite3.connect(f"file:{beacon_db_path}?mode=ro", uri=True, timeout=30)
             first = bcon.execute("SELECT MIN(ts) FROM beacons").fetchone()[0]
             hot_first = first
+
+        def _window(target):
+            t = datetime.fromisoformat(target)
+            return (t - timedelta(minutes=MATCH_WINDOW_MIN),
+                    t + timedelta(minutes=MATCH_WINDOW_MIN))
+
+        def _hot_covers(t0: str) -> bool:
+            return bcon is not None and hot_first is not None and hot_first <= t0
+
         try:
+            # Windows the hot DB has already purged, read from the archive in
+            # one pass per day before the loop.
+            cold: dict[str, tuple[bool, list[tuple]] | None] = {}
+            if archive_root is not None and archive.available():
+                days = archive.archived_days(archive_root)
+                wanted = {}
+                for target in by_target:
+                    w = _window(target)
+                    if (not _hot_covers(_iso(w[0]))
+                            and archive.covers(archive_root, *w, days=days)):
+                        wanted[target] = w
+                if wanted:
+                    cold = _archive_observations(archive_root, wanted, soaring_types,
+                                                 pos_min_vario, neg_max_vario)
             placeholders = ",".join("?" * len(soaring_types))
             labelable = (f"((circling = 1 AND vario > {pos_min_vario}) OR "
                          f"(circling = 0 AND vario < {neg_max_vario}))")
             for target, fcs in by_target.items():
-                t = datetime.fromisoformat(target)
-                t0 = _iso(t - timedelta(minutes=MATCH_WINDOW_MIN))
-                t1 = _iso(t + timedelta(minutes=MATCH_WINDOW_MIN))
-                beacons, reason = [], None
-                if bcon is None or hot_first is None or hot_first > t0:
+                w = _window(target)
+                t0, t1 = _iso(w[0]), _iso(w[1])
+                beacons, reason, source = [], None, None
+                if target in cold:
+                    source = "archive"
+                    if cold[target] is None:
+                        reason = "archive_unreadable"
+                    else:
+                        alive, beacons = cold[target]
+                        if not alive:
+                            reason = "feed_outage"
+                elif not _hot_covers(t0):
                     reason = "no_observation_data"
                 else:
                     alive = bcon.execute("SELECT 1 FROM beacons WHERE ts >= ? AND ts <= ? "
@@ -476,6 +540,8 @@ def score_due(ledger_path, beacon_db_path, soaring_types, label_for,
                         grids = _load_grids(con, fc["id"])
                         units = build_units(fc, grids, beacons, label_for) if grids else []
                         status, why, metrics = score_forecast(fc, grids, units)
+                        if source:
+                            metrics = {**metrics, "observed_from": source}
                     con.execute(
                         "INSERT INTO outcomes (forecast_id, scored_at, rules_version, "
                         "status, reason, metrics) VALUES (?,?,?,?,?,?)",
@@ -535,6 +601,45 @@ def _ci(stat_fn, n_items: int, boot: int, rng) -> tuple[float | None, float | No
 _RANKERS = {"served": 1, "model": 2, "terrain": 3, "persistence": 4}
 
 
+# Outcomes read per query by the summary, ~2.6 KB each.
+_SUMMARY_PAGE = 500
+
+
+def _judged(con: sqlite3.Connection, since: str, horizon: int,
+            until: str = "9999") -> tuple[dict, list, np.ndarray]:
+    """
+    One horizon's scored forecasts, as the numbers the scorecard is made of:
+    how many had each status, the units of every judged one (one array each:
+    label, then the _RANKERS columns), and their (n_pos, n_neg, pos_hot).
+
+    A page at a time, keeping only those numbers.  The stored metrics decode to
+    about eight times their size as Python objects, and every horizon's used to
+    be decoded at once: by December 2026 that was over 1 GB for one request, in
+    a container capped at 3.5.  Pages rather than one long cursor because an
+    open read blocks the job that writes the next forecasts.
+    """
+    status_counts: dict[str, int] = {}
+    units, tallies = [], []
+    after = (since, 0)                      # ids start at 1, so target_at >= since
+    while rows := con.execute(
+            """SELECT f.target_at, f.id, o.status, o.metrics
+               FROM forecasts f JOIN outcomes o ON o.forecast_id = f.id
+               WHERE f.horizon_min = ? AND (f.target_at, f.id) > (?, ?)
+                 AND f.target_at <= ?
+               ORDER BY f.target_at, f.id LIMIT ?""",
+            (horizon, *after, until, _SUMMARY_PAGE)).fetchall():
+        after = rows[-1][:2]
+        for _, _, status, metrics in rows:
+            status_counts[status] = status_counts.get(status, 0) + 1
+            if status not in ("supported", "contradicted", "unverifiable"):
+                continue
+            m = json.loads(metrics)
+            if m.get("units"):
+                units.append(np.array([x[:5] for x in m["units"]], dtype=float))
+                tallies.append((m["n_pos"], m["n_neg"], m["pos_hot"]))
+    return status_counts, units, np.array(tallies, dtype=int).reshape(-1, 3)
+
+
 def horizon_summary(ledger_path, days: float = 30, boot: int = 1000,
                     now: datetime | None = None, seed: int = 0) -> dict:
     """Per-horizon scorecard over the last `days` of scored forecasts.
@@ -560,89 +665,83 @@ def horizon_summary(ledger_path, days: float = 30, boot: int = 1000,
     rng = np.random.default_rng(seed)
     con = connect(ledger_path)
     try:
-        rows = con.execute(
-            """SELECT f.horizon_min, o.status, o.reason, o.metrics
-               FROM forecasts f JOIN outcomes o ON o.forecast_id = f.id
-               WHERE f.target_at >= ? AND f.target_at <= ?""", (since, until)).fetchall()
-        issued = dict(con.execute(
-            "SELECT horizon_min, COUNT(*) FROM forecasts WHERE target_at >= ? "
-            "AND target_at <= ? GROUP BY horizon_min", (since, until)).fetchall())
+        horizons = [h for (h,) in con.execute(
+            "SELECT DISTINCT horizon_min FROM forecasts WHERE target_at >= ? "
+            "AND target_at <= ? ORDER BY horizon_min", (since, until)).fetchall()]
+        return {"days": days, "rules_version": RULES_VERSION, "hotspot_frac": HOTSPOT_FRAC,
+                "horizons": [_horizon_row(con, since, h, boot, rng, until) for h in horizons]}
     finally:
         con.close()
 
-    by_h: dict[int, list] = {}
-    for h, status, reason, metrics in rows:
-        by_h.setdefault(h, []).append((status, reason, json.loads(metrics)))
 
-    out = []
-    for h in sorted(set(issued) | set(by_h)):
-        recs = by_h.get(h, [])
-        status_counts: dict[str, int] = {}
-        for s, _, _ in recs:
-            status_counts[s] = status_counts.get(s, 0) + 1
-        judged = [m for s, _, m in recs if s in ("supported", "contradicted", "unverifiable")
-                  and m.get("units")]
-        row = {"horizon_min": h, "issued": issued.get(h, 0), "scored": len(recs),
-               "status": status_counts,
-               "units_pos": sum(m["n_pos"] for m in judged),
-               "units_neg": sum(m["n_neg"] for m in judged),
-               "forecasts_with_units": len(judged)}
+def _horizon_row(con: sqlite3.Connection, since: str, h: int, boot: int, rng,
+                 until: str = "9999") -> dict:
+    """One line of the scorecard; its arrays are gone before the next is read.
 
-        # within-forecast concordance per ranker
-        for name, col in _RANKERS.items():
-            per = []
-            for m in judged:
-                u = np.array([x[:5] for x in m["units"]], dtype=float)
-                c, n = _concordance(u[u[:, 0] == 1, col], u[u[:, 0] == 0, col])
-                if n:
-                    per.append((c, n))
-            if per:
-                arr = np.array(per)
-                point = arr[:, 0].sum() / arr[:, 1].sum()
-                lo, hi = _ci(lambda idx: arr[idx, 0].sum() / arr[idx, 1].sum(),
-                             len(arr), boot, rng)
-                row[f"within_{name}"] = {"value": round(point, 3),
-                                         "lo": None if lo is None else round(lo, 3),
-                                         "hi": None if hi is None else round(hi, 3),
-                                         "forecasts": len(arr)}
-            else:
-                row[f"within_{name}"] = None
+    `until` is the inclusive upper bound horizon_summary passes for a past
+    `now`; "9999" (any ISO time sorts below it) leaves the window open."""
+    status_counts, judged, tallies = _judged(con, since, h, until)
+    # Counted after the outcomes were read, so scored can never exceed issued.
+    issued = con.execute("SELECT COUNT(*) FROM forecasts WHERE horizon_min = ? "
+                         "AND target_at >= ? AND target_at <= ?",
+                         (h, since, until)).fetchone()[0]
+    row = {"horizon_min": h, "issued": issued, "scored": sum(status_counts.values()),
+           "status": status_counts,
+           "units_pos": int(tallies[:, 0].sum()),
+           "units_neg": int(tallies[:, 1].sum()),
+           "forecasts_with_units": len(judged)}
 
-        # hotspot hit rate
-        hits = np.array([[m["pos_hot"], m["n_pos"]] for m in judged if m["n_pos"]], dtype=float)
-        if hits.size:
-            lo, hi = _ci(lambda idx: hits[idx, 0].sum() / hits[idx, 1].sum(),
-                         len(hits), boot, rng)
-            row["hit_rate"] = {"value": round(hits[:, 0].sum() / hits[:, 1].sum(), 3),
-                               "lo": None if lo is None else round(lo, 3),
-                               "hi": None if hi is None else round(hi, 3),
-                               "chance": HOTSPOT_FRAC}
+    # within-forecast concordance per ranker
+    for name, col in _RANKERS.items():
+        per = []
+        for u in judged:
+            c, n = _concordance(u[u[:, 0] == 1, col], u[u[:, 0] == 0, col])
+            if n:
+                per.append((c, n))
+        if per:
+            arr = np.array(per)
+            point = arr[:, 0].sum() / arr[:, 1].sum()
+            lo, hi = _ci(lambda idx: arr[idx, 0].sum() / arr[idx, 1].sum(),
+                         len(arr), boot, rng)
+            row[f"within_{name}"] = {"value": round(point, 3),
+                                     "lo": None if lo is None else round(lo, 3),
+                                     "hi": None if hi is None else round(hi, 3),
+                                     "forecasts": len(arr)}
         else:
-            row["hit_rate"] = None
+            row[f"within_{name}"] = None
 
-        # pooled across forecasts (where + whether), Brier, base rate
-        per_fc = [np.array([x[:2] for x in m["units"]], dtype=float) for m in judged]
-        if per_fc:
-            allu = np.vstack(per_fc)
-            labels, probs = allu[:, 0].astype(int), allu[:, 1]
-            auc = _auc(labels, probs)
+    # hotspot hit rate
+    hits = tallies[tallies[:, 0] > 0][:, [2, 0]].astype(float)     # pos_hot, n_pos
+    if hits.size:
+        lo, hi = _ci(lambda idx: hits[idx, 0].sum() / hits[idx, 1].sum(),
+                     len(hits), boot, rng)
+        row["hit_rate"] = {"value": round(hits[:, 0].sum() / hits[:, 1].sum(), 3),
+                           "lo": None if lo is None else round(lo, 3),
+                           "hi": None if hi is None else round(hi, 3),
+                           "chance": HOTSPOT_FRAC}
+    else:
+        row["hit_rate"] = None
 
-            def pooled(idx):
-                sel = np.vstack([per_fc[k] for k in idx])
-                return _auc(sel[:, 0].astype(int), sel[:, 1])
-            lo, hi = _ci(pooled, len(per_fc), min(boot, 300), rng)
-            row["pooled_served"] = None if auc is None else {
-                "value": round(auc, 3),
-                "lo": None if lo is None else round(lo, 3),
-                "hi": None if hi is None else round(hi, 3)}
-            row["brier"] = round(float(np.mean((probs - labels) ** 2)), 4)
-            row["base_rate"] = round(float(labels.mean()), 3)
-            row["mean_forecast"] = round(float(probs.mean()), 3)
-        else:
-            row["pooled_served"] = row["brier"] = row["base_rate"] = row["mean_forecast"] = None
-        out.append(row)
-    return {"days": days, "rules_version": RULES_VERSION,
-            "hotspot_frac": HOTSPOT_FRAC, "horizons": out}
+    # pooled across forecasts (where + whether), Brier, base rate
+    if judged:
+        allu = np.vstack([u[:, :2] for u in judged])
+        labels, probs = allu[:, 0].astype(int), allu[:, 1]
+        auc = _auc(labels, probs)
+
+        def pooled(idx):
+            sel = np.vstack([judged[k][:, :2] for k in idx])
+            return _auc(sel[:, 0].astype(int), sel[:, 1])
+        lo, hi = _ci(pooled, len(judged), min(boot, 300), rng)
+        row["pooled_served"] = None if auc is None else {
+            "value": round(auc, 3),
+            "lo": None if lo is None else round(lo, 3),
+            "hi": None if hi is None else round(hi, 3)}
+        row["brier"] = round(float(np.mean((probs - labels) ** 2)), 4)
+        row["base_rate"] = round(float(labels.mean()), 3)
+        row["mean_forecast"] = round(float(probs.mean()), 3)
+    else:
+        row["pooled_served"] = row["brier"] = row["base_rate"] = row["mean_forecast"] = None
+    return row
 
 
 def examples(ledger_path, status: str = "supported", horizon_min: int | None = None,

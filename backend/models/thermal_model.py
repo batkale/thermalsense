@@ -14,6 +14,7 @@ from config import (MODEL_PATH, BUFFER_PATH, GRID_RADIUS, LAT_MIN, LAT_MAX, LON_
                     PRIORITY_BBOX, PRIORITY_SEED_LIMIT)
 from evaluation.holdout import split as bench_split
 from evaluation.metrics import grouped_auc, paired_delta_ci
+from models.xgb_thread import in_own_thread
 from pipeline.feature_engineering import FEATURE_COUNT, COL_HIRES, HIRES_COUNT, LEGACY_WIDTHS
 
 
@@ -972,13 +973,15 @@ class ThermalModel:
             log.info("[model] no new samples since the last fit — skipping fit")
             return
 
-        # to_thread for the same reason as predict(): the fit is pure CPU and the
-        # app runs a single worker, so calling it inline froze every request for
-        # the duration of the boosting run.  Only one fit runs at a time — both
-        # callers hold _training_lock in main.py — and rebinding self.model is a
-        # single attribute assignment, so a concurrent predict() sees either the
-        # old model or the new one, never a half-built state.
-        await asyncio.to_thread(self.fit_and_gate)
+        # Off the event loop for the same reason as predict(): the fit is pure CPU
+        # and the app runs a single worker, so calling it inline froze every
+        # request for the duration of the boosting run.  On a thread of its own
+        # rather than a pool one because the fit scores the challenger and the
+        # serving model there (see in_own_thread).  Only one fit runs at a time —
+        # both callers hold _training_lock in main.py — and rebinding self.model
+        # is a single attribute assignment, so a concurrent predict() sees either
+        # the old model or the new one, never a half-built state.
+        await in_own_thread(self.fit_and_gate)
         # Cleared only once the fit has returned, so a fit that raised or was
         # cut off by the cycle timeout runs again next cycle.  Nothing appends
         # meanwhile: every caller holds _training_lock.
@@ -1249,6 +1252,7 @@ class ThermalModel:
         limit: int = 5000,
         reset: bool = False,
         priority_only: bool = False,
+        include_priority: bool = True,
     ) -> dict:
         """
         Backfill the training buffer from the historical beacons DB.
@@ -1257,7 +1261,8 @@ class ThermalModel:
         from `limit`: every labelable one up to PRIORITY_SEED_LIMIT per source
         (hot DB, archive), then the worldwide sample of `limit`, which skips the
         box.  priority_only=True takes the box alone -- the one-off backfill of
-        the Turkish rows earlier seeds sampled past.
+        the Turkish rows earlier seeds sampled past.  include_priority=False
+        skips the box altogether, for the night the catch-up has just taken it.
 
         Groups beacons into (0.5° lat × 0.5° lon × UTC hour) buckets so that
         historical meteo is fetched once per bucket rather than once per beacon.
@@ -1373,15 +1378,20 @@ class ThermalModel:
                     "buffer_total": len(self._buffer_X),
                 }
             base_args = (cutoff, *soaring_ids)
-            pri_total, pri_rows = _strided(
+            take_box = include_priority or priority_only
+            pri_total, pri_rows = (_strided(
                 con, f"{where} AND {in_box}", (*base_args, *box_args), PRIORITY_SEED_LIMIT)
+                if take_box else (0, []))
             if priority_only:
                 total, rows = 0, []
             else:
                 total, rows = _strided(
                     con, f"{where} AND NOT {in_box}", (*base_args, *box_args), limit)
             total += pri_total
-            if total == 0:
+            # An empty hot DB is only the end when there is no archive to read:
+            # two quiet November days left it without a single Turkish row, and
+            # returning here then skipped every archived day a backfill asked for.
+            if total == 0 and not archive_days:
                 log.warning(
                     "[seed] no untowed classified soaring beacons in the window — "
                     "history predates aircraft-type or aerotow filtering; let the "
@@ -1422,7 +1432,7 @@ class ThermalModel:
                     ARCHIVE_DIR, older[0], older[-1], sorted(SOARING_AC_TYPES),
                     _POSITIVE_MIN_VARIO, _NEGATIVE_MAX_VARIO, PRIORITY_SEED_LIMIT,
                     bbox=PRIORITY_BBOX,
-                )
+                ) if take_box else []
                 cold = [] if priority_only else _archive.training_rows(
                     ARCHIVE_DIR, older[0], older[-1], sorted(SOARING_AC_TYPES),
                     _POSITIVE_MIN_VARIO, _NEGATIVE_MAX_VARIO, limit,
@@ -1700,16 +1710,19 @@ class ThermalModel:
         )
         rng  = np.random.default_rng()
         runs = np.empty((_MC_SAMPLES, features.shape[0]))
+        # One working copy for all passes.  A fresh one per pass was 50
+        # allocations of ~9.7 MB for every map, to change ten of its 30 columns.
+        f = features.copy()
         for i in range(_MC_SAMPLES):
-            f = features.copy()
             for col, kind, scale in _MC_NOISE:
                 if col >= f.shape[1]:
                     continue
                 noise = rng.standard_normal() * scale
+                # Always from the untouched column, so passes never add up.
                 if kind == "rel":
-                    f[:, col] *= (1.0 + noise)
+                    np.multiply(features[:, col], 1.0 + noise, out=f[:, col])
                 else:
-                    f[:, col] += noise
+                    np.add(features[:, col], noise, out=f[:, col])
             runs[i] = scorer(f)
         mean = np.clip(runs.mean(axis=0), 0, 1)
         std  = runs.std(axis=0)

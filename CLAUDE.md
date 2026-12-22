@@ -11,7 +11,7 @@ traffic. The model trains itself online from the Open Glider Network (OGN) APRS
 feed — every circling, climbing glider is a positive label.
 
 Live deployment: `https://thermalsense-tr.polandcentral.cloudapp.azure.com`
-(Azure VM, 2 vCPU / 3.9 GB RAM, app container capped at 1.5 GB — see
+(Azure VM, 2 vCPU / 3.9 GB RAM, app container capped at 2.5 GB — see
 [DEPLOY.md](DEPLOY.md); the limits below were first set for an 896 MB box).
 **Merging to `main` deploys it:** cron on the VM runs
 [deploy/auto-deploy.sh](deploy/auto-deploy.sh) every five minutes, with a
@@ -55,13 +55,13 @@ docker compose up -d --build
 
 There is no lint or typecheck step configured. `pytest.ini` sets
 `asyncio_mode = auto`, so async tests need no decorator.
-`test_meteo_client.py::test_hour_index_falls_back_when_stamp_absent` fails
-whenever the suite runs between 00:00 and 03:00 UTC: it drops the first
-three hours of a day's array and then looks for the current hour in it. That
-is the test, not a regression.
+`test_meteo_client.py`'s hour-index tests build their arrays relative to the
+current hour. Until 26 Nov 2026 one dropped the first three hours of a UTC day
+and then looked for the current hour, so it failed every night from 00:00 to
+03:00 UTC.
 
-`tests/conftest.py` points the model, buffer, beacon DB, archive and terrain
-cache paths at each test's `tmp_path` (autouse). Keep it that way: before it, a
+`tests/conftest.py` points the model, buffer, beacon DB, archive, terrain and
+land-cover cache paths at each test's `tmp_path` (autouse). Keep it that way: before it, a
 run replaced the real `training_buffer.npz` with 3 stub rows — the buffer
 committed from 17 Sep to 30 Sep 2026 was that file — and wrote into a local
 `ogn_history.db`. The terrain cache was the same story until 16 Nov 2026: the
@@ -78,8 +78,9 @@ local `cache/terrain-copernicus/points.json` held 200 entries, all
 | [backend/pipeline/hires_terrain.py](backend/pipeline/hires_terrain.py) | The 8 full-resolution terrain columns (slope, northness, eastness, ruggedness, TPI at 150/400/1000/2500 m), vectorised. `evaluation/hires_terrain.py` stays the scalar reference they were measured with; a test pins the two together |
 | [backend/pipeline/solar.py](backend/pipeline/solar.py) | Sun position, per-cell cos(incidence). Candidate feature, evaluation-only so far |
 | [backend/models/thermal_model.py](backend/models/thermal_model.py) | `ThermalModel`: load/save, MC-dropout predict, online retrain + quality gate, physics fallback |
+| [backend/models/xgb_thread.py](backend/models/xgb_thread.py) | `in_own_thread`: every call that asks a booster for a result goes through it. XGBoost keeps its last result per (thread, model) until the thread exits, so the thread must end with the call. A test fails on any that does not |
 | [backend/data/ogn_client.py](backend/data/ogn_client.py) | APRS TCP client, beacon parser, plausibility gate (`_admit`), SQLite history, retention purge |
-| [backend/data/meteo_client.py](backend/data/meteo_client.py) | Open-Meteo forecast + historical NWP (no API key). Archived hours are cached to disk forever, keyed on the same (0.5°, hour) bucket `/seed` groups on — 10k calls/day against ~1M buckets a year means an uncached rebuild is months, not an afternoon, and Open-Meteo revises its archive so an uncached rebuild would not even reproduce the same buffer |
+| [backend/data/meteo_client.py](backend/data/meteo_client.py) | Open-Meteo forecast + historical NWP (no API key). Archived hours are cached to disk forever, keyed on the same (0.5°, hour) bucket `/seed` groups on — 10k calls/day against ~1M buckets a year means an uncached rebuild is months, not an afternoon, and Open-Meteo revises its archive so an uncached rebuild would not even reproduce the same buffer. Memory holds an index of that file and the 5,000 hours last used, not all of it |
 | [backend/data/terrain_client.py](backend/data/terrain_client.py) | Elevation lookups, grid snapping, disk cache. `TERRAIN_SOURCE=copernicus` (default) reads Copernicus first and sends only the points it cannot answer to OpenTopoData; each source has its own cache directory so the two are never stitched into one grid. Both in-memory caches are bounded LRUs, and points persist as an append-only journal (`points.bin`) — see "Resource budget" |
 | [backend/data/dem_client.py](backend/data/dem_client.py) | Copernicus GLO-30 COG reader: range requests on public S3, no key, no quota. Verified against GDAL on 65 points (Türkiye, Alps, >50°N, both hemispheres, integer-degree edges): max difference 0.0000 m. A missing tile is `None`, never 0 m |
 | [backend/data/cog.py](backend/data/cog.py) | Minimal COG parsing shared by land cover and elevation: little-endian tiled DEFLATE, integer and float samples, horizontal and floating-point predictors |
@@ -91,8 +92,10 @@ local `cache/terrain-copernicus/points.json` held 200 entries, all
 | [frontend/src/hooks/useBackend.js](frontend/src/hooks/useBackend.js) | Prediction fetch, WebSocket lifecycle, viewport declaration, glider paths |
 | [frontend/src/components/ThermalMap.jsx](frontend/src/components/ThermalMap.jsx) | Leaflet map, heatmap canvas, glider markers and tracks |
 | [frontend/src/components/CompareLayer.jsx](frontend/src/components/CompareLayer.jsx) | Raw data / product comparison: the before/after divider, the raw-inputs canvas and the two caption cards |
+| [frontend/src/components/Thermal3D.jsx](frontend/src/components/Thermal3D.jsx), [frontend/src/services/thermal3d.js](frontend/src/services/thermal3d.js) | The 3D view of one scan (2B/3B switch, `?view=3d`): renderer, camera, picking and caption in the component; terrain, ground texture, thermal columns, ceiling, labels and aircraft as plain three.js builders in the service. Lazy-loaded, so three.js is its own chunk |
 | [frontend/src/i18n/strings.js](frontend/src/i18n/strings.js) | TR/EN dictionaries — must stay in key parity |
-| [frontend/about.html](frontend/about.html), [frontend/src/landing/](frontend/src/landing/) | Landing page at `/about`, written as a scrolling pre-seed pitch about low-altitude fixed-wing UAVs (civil / dual-use framing): a second page of the same Vite build, not a route in the app. Own stylesheet and own TR/EN dictionary (`landing/strings.js`); language and theme come from the app's two providers, so both are one choice across the two pages |
+| [frontend/about.html](frontend/about.html), [frontend/src/landing/](frontend/src/landing/) | Landing page at `/about`, written as a short scrolling pitch for ThermalSense as aviation software (paraglider and glider pilots first, low-altitude fixed-wing UAVs next; civil / dual-use), then a closed appendix of evidence: a second page of the same Vite build, not a route in the app. Own stylesheet and own TR/EN dictionary (`landing/strings.js`); language and theme come from the app's two providers, so both are one choice across the two pages |
+| [frontend/src/theme/brand.css](frontend/src/theme/brand.css), [docs/brand-guidelines.md](docs/brand-guidelines.md) | The one palette (`--ts-*` primitives) both pages map their tokens onto, and the brand guide that documents it. Change a colour in both |
 | [DEPLOY.md](DEPLOY.md) | Hosting rationale, sizing, TLS, operating runbook |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Data flow, feature pipeline, training loop, resource budget |
 
@@ -202,7 +205,7 @@ Breaking any of these has taken the app down or silently corrupted results befor
   `MAX_SAMPLE_GRIDS` (60) candidate grids and stops early on whichever of three
   bounds arrives first: that count, `SAMPLE_TIME_BUDGET_S` (150 s, against the
   cycle's own `UPDATE_INTERVAL - 30` deadline), or Open-Meteo's 10,000 forecast
-  calls for the day. The fit runs via `asyncio.to_thread`.
+  calls for the day. The fit runs off the event loop (`in_own_thread`).
 - **Why the old fixed 20 is gone:** it existed to spare OpenTopoData's
   1,000/day, which Copernicus removed, and it held collection to ~200 samples a
   day — weeks from the 30 mixed-label groups the gate needs. The 1.1 s pacing
@@ -299,6 +302,20 @@ Breaking any of these has taken the app down or silently corrupted results befor
   - **Backfill:** `POST /seed?priority_only=true` takes the box alone, the
     one-off backfill of what earlier seeds sampled past. `last_seed` reports
     `priority_rows` and `priority_added`.
+  - **It runs itself, once** (since 27 Nov 2026). Nobody managed to send that
+    POST with the admin key from a shell in six days, so the first nightly
+    seed after the change does it: `_priority_catchup_once` seeds the box over
+    `PRIORITY_CATCHUP_DAYS` (60; the VM's archive begins 21 Oct), and that
+    night's ordinary seed runs with `include_priority=False` so nothing is
+    taken twice. The marker `/data/data/priority_catchup.json` holds the
+    result and makes it once only, whatever the outcome: a run that died
+    halfway may already have added rows. `/training/status` shows it as
+    `priority_catchup`. Delete the marker to run it again.
+  - **An empty hot DB no longer ends the seed early.** It returned "no rows"
+    whenever the hot DB had nothing labelable in its window, before reading a
+    single archived day. Two quiet November days leave the hot DB with no
+    Turkish row at all, so every Türkiye backfill would have found nothing.
+    It now returns early only when there is no archive either.
 
   **This is not much data, and the feed cannot give more.** Measured on the
   52-day archive (17 Aug–5 Nov): OGN heard 143 soaring aircraft over Türkiye
@@ -629,6 +646,21 @@ Breaking any of these has taken the app down or silently corrupted results befor
   `cape_base` key, now holding the new top (`_with_legacy_base`), so an older
   image's `/seed` still reads them after a rollback; nothing in this code
   reads the key, and old entries are recomputed from their own fields.
+- **More days do not yet measurably help on an unseen day, measured 20 Nov
+  2026** (`evaluation/learning_curve.py`, live buffer of 20 Nov: 71,034 rows
+  after `_fit_rows`, 57 scorable days, 4,487 (day, cell, hour) units, seeds
+  0–2). It replays the buffer: for each day D the production fit on every day
+  before D against the same fit on days before D − 7, both blind to D, paired
+  on D's units. Pooled: **+0.001 [−0.008, +0.011] / +0.001 [−0.005, +0.008] /
+  +0.004 [−0.004, +0.012] — inconclusive.** A 14-day gap: +0.010 / +0.005 /
+  +0.012, one interval clear of zero. Only September, with 2–14 days of
+  history, gains from a week: +0.016 / +0.006 / +0.021, two of three clear;
+  October and November ±0.004. The model does beat terrain on days it never
+  saw: +0.022 to +0.025, every interval clear. Its out-of-day score is
+  0.535–0.538, the ledger's 0.52–0.54; grouped CV on the same units 0.542–0.544
+  (forward minus CV −0.004 to −0.008, one clear). The newer model has also seen
+  the seven days nearest D, so a gain could not separate quantity from recency.
+  Re-run as the buffer grows; `models/score_history.py` answers it forward.
 - **Quality gate:** the challenger and the serving model are scored on identical
   rows from a *frozen, group-disjoint* benchmark (`evaluation/holdout.py`), and
   the challenger is **rejected only when the paired bootstrap CI
@@ -653,17 +685,22 @@ Breaking any of these has taken the app down or silently corrupted results befor
   At 23:55 UTC the serving model is copied to `SCORE_SNAPSHOT_DIR/<next
   day>.json` — it has seen nothing of that day. At 03:00 UTC, after the
   nightly seed has added yesterday, every row of yesterday (both sides of the
-  split: no copy saw any of them), at the AGL floor, is scored by that copy and
-  by the copies from `SCORE_COMPARE_DAYS` (7, 28) earlier, served
-  (`_score_served`) and grouped by `decision_ids`, with paired deltas; terrain
-  alone beside them; and that day's ledger per horizon. **Read the delta, not
-  a day's own score** — days differ in difficulty. Rows carry day-of-year, not
-  year, so a copy whose buffer already held the same day-of-year (a buffer
-  older than a year) records `seen_in_training` instead of a score. The
-  snapshot is skipped if it fires after 23:59, and a missed 03:00 run is
-  caught up for 7 days (and once 10 minutes after start). Copies are ~330 KB,
-  kept `SCORE_SNAPSHOT_KEEP_DAYS` (35). `horizon_summary` takes a past `now` as
-  an inclusive upper bound for this; without one it counts as before.
+  split: no copy saw any of them), masked by `_fit_rows` as a fit is, is
+  scored by that copy and by the copies from `SCORE_COMPARE_DAYS` (7, 28)
+  earlier, served (`_score_served`) and grouped by `decision_ids`, with paired
+  deltas; terrain alone beside them; and that day's ledger per horizon. **Read
+  the delta, not a day's own score** — days differ in difficulty. Rows carry
+  day-of-year, not year, so a copy whose buffer already held the same
+  day-of-year (a buffer older than a year) records `seen_in_training` instead
+  of a score. The snapshot is skipped if it fires after 23:59, and a missed
+  03:00 run is caught up for 7 days (and once 10 minutes after start). Copies
+  are ~330 KB, kept `SCORE_SNAPSHOT_KEEP_DAYS` (35). Both jobs run through
+  `in_own_thread` (saving a copy and reading its stored score are booster
+  calls too), and `test_no_xgboost_call_runs_on_a_thread_that_stays` runs
+  them. The terrain baseline is `_terrain_multiplier`; remove that and the
+  same test fails until the job is given the place-alone ranker instead.
+  `horizon_summary` takes a past `now` as an inclusive upper bound for this;
+  without one it counts as before.
 - **XGBoost thread trap:** `fit_and_gate` promotes the challenger object
   directly, and a booster keeps the `nthread` it was *fitted* under.
   `_for_serving()` retunes at the promotion and save points. `save_model` does
@@ -690,8 +727,11 @@ Breaking any of these has taken the app down or silently corrupted results befor
   and the invented 500 W/m² carried night rows past `_MIN_SOLAR_GHI`. The
   sampler is strict now, and `load()` drops rows matching
   `meteo_client.is_fallback_row` (seven columns at once; no genuine row matched
-  more than two). **`/predict` still shows the fallback as if it were a
-  forecast** — deliberate for an offline demo, but nothing on screen says so.
+  more than two). **`/predict` still serves a map built on the fallback** —
+  deliberate for an offline demo. Since the ledger (PR #8) the response
+  carries `meteo_fallback`, and the map note (`meteoFallbackMap`) says the
+  weather is default values, so trust the terrain ranking, not the percentages.
+  The weather bar's figures themselves are not marked.
 
 ## API
 
@@ -704,6 +744,7 @@ Breaking any of these has taken the app down or silently corrupted results befor
 | `GET /ogn/glider/{id}` | One aircraft by **exact** id, ignoring the viewport. `{"glider": null}` when it is gone — not a 404 |
 | `GET /thermals/active` | Clusters of circling gliders |
 | `GET /elevation?lat=&lon=` | Single SRTM point |
+| `GET /terrain/relief?lat=&lon=` | The scan patch's elevation every `RELIEF_STEP` (0.001°, ~100 m), 101 × 101, same snapped centre and row order as `heatmap`, for the 3D view. `source` is `copernicus` or `lattice` (the model's interpolated grid, when Copernicus cannot answer); `filled` counts sea points taken from the lattice. 503 when neither answers. Display only |
 | `GET /weather?lat=&lon=&forecast_h=` | Sky and local clock at one point, no model run — for the pinned glider card. Same cached meteo call as `/predict` |
 | `GET /healthz` | `{status, model_loaded}` |
 | `POST /train` | Admin. Background retrain |
@@ -834,6 +875,42 @@ dragging redraws nothing — which matters when one layer is a 40,401-cell grid.
   comparison is on, because the caption cards hang from the top of the divider
   and the divider starts at the centre — where the note otherwise sits.
 
+**The 3D view draws one scan, and keeps measured and drawn apart** (added
+26 Nov 2026; the 2B/3B switch on the map, or `?view=3d`). The scan patch is a
+block of real relief (`/terrain/relief`; at İnönü 818–1,383 m, one DEM block,
+0.58 s cold) under the same Esri imagery and the heatmap painted exactly as
+in 2D (`services/thermalColor.js` is the one colour scale). Over it: a column
+from each hotspot to the thermal top, a sheet at that top, and the live
+aircraft at reported altitude with their trails. The Leaflet map stays
+mounted underneath, so the viewport the socket streams and the 2D view a user
+left are both kept.
+- **The columns are an illustration, and the caption says so.** The model
+  predicts a probability per cell, not a thermal's width or lean. Hotspots
+  are 8-cell blocks that are local maxima, in the top 15% of blocks and at
+  least half the peak, at least max(900 m, 0.8 × top) apart; half the peak
+  alone admitted every bump of the flat 11–28% İnönü grid. Position is
+  relative, colour and opacity are the absolute probability. The lean is the
+  10 m wind at an assumed 2 m/s climb (`CLIMB_MS`).
+- **Every height is drawn ×1.5** (`VERTICAL_SCALE`) — terrain, ceiling and
+  aircraft alike, so nothing sinks into a raised hill. The caption states it.
+- **The same rules as the 2D icons:** the icon may be dead-reckoned, the
+  trail and the line to the ground never are. An aircraft is a flat
+  silhouette (heading from above) plus a camera-facing dot, because a flat
+  shape vanishes edge-on.
+- **A click on the terrain scans there, a click on an aircraft pins it**, and
+  in 3D the search box scans the place found (it only moved the hidden map).
+  Turning on the comparison or the cloud layer returns to 2D: both are
+  Leaflet-only. Choosing 3D turns the comparison off.
+- **Without `/terrain/relief` it still works:** it draws the 121 samples
+  `/predict` sent, filled to 51 × 51, and the caption says "interpolated
+  between 1 km samples". Imagery that fails leaves shaded relief.
+- Light is the sun at `target_at` (`sunPosition`), so the slopes it lights
+  are the ones the model's sun-angle column rewards; at night the sky goes
+  dark and no columns are drawn. The view carries the imagery and Copernicus
+  credit itself, since it covers Leaflet's attribution control.
+- `renderer.forceContextLoss()` on unmount is load-bearing: every 2D → 3D
+  switch makes a new WebGL context, and browsers stop at about sixteen.
+
 **The landing page (`/about`) is a second page, and it quotes this file.**
 `vite.config.js` lists `index.html` and `about.html` as build inputs, and
 `_static_file` in `main.py` is what makes `/about` answer with `about.html` —
@@ -841,19 +918,67 @@ before it, the catch-all served the map app for any path that was not an exact
 file name. The map app stays at `/`, so `?compare=1` and `?panel=training`
 links keep working; the landing page links to both.
 
-- **It is a pre-seed pitch**, fourteen sections that scroll as one page,
-  about **low-altitude fixed-wing UAVs** (below ~10,000 ft — the band thermals
-  form in). Rewritten 17 Nov 2026 after the TUSAŞ HANGAR BİGG mentor review,
-  whose wording rules sit at the top of `landing/strings.js` and bind every
-  edit: never a bare "İHA"/"UAV" (it reads as a quadcopter), no "long/high
-  endurance" class name (LALE is gone), "termal verisi" not "planör verisi",
-  civil/dual-use rather than "defence is our main target", flight *duration*
-  never range, no diverting from the mission for a thermal, no internet and
-  no extra hardware on the aircraft — maps are made before flight and handed
-  to the GCS. It carries three kinds of figure and must keep them apart:
-  published third-party results (soaring flight tests, the market reports),
-  each linked, with a bibliography as the last section; our own scores; and
-  labelled assumptions (the 1 / (1 − f) calculator, the SOM line).
+- **It is a short pitch for aviation software, then a closed appendix**
+  (rewritten 1 Dec 2026 after the second İsmet Bey meeting and Tolga's
+  review). **The hook comes first**, because a visitor should be convinced
+  with the least scrolling (the founder's call, same day): at 1280 × 800 the
+  cover alone holds the claim, the blind-search-against-a-map picture, the
+  live thermal count, both buttons and three figures, and on a phone the
+  picture sits right under the buttons. Then how it works (the problem folded
+  into its first line), product, use cases, market, competition, team,
+  milestones with TRL, business model canvas and the call. İsmet Bey's deck
+  order (team and milestones second) is for the slide deck, not this page;
+  check the first screen at both sizes after any change to the cover. The
+  rules from that review sit first in the header of
+  `landing/strings.js`: **we make software, not aircraft**, so the market is
+  sized as UAV software (TAM) and flight-planning software (SAM), never as the
+  fixed-wing platform market the old TAM used; paragliding and gliding lead,
+  because that is where thermals are used today and where a field trial can
+  happen before any UAV test; civil first, public safety as the dual-use
+  extension, and no pitch for longer military patrols; use cases as personas
+  under paraglider / glider / UAV, then civil vs public safety naming who uses
+  it; every organisation named is a target, never a partner, and the page
+  says there is no agreement yet; competitors one per column; revenue is a
+  hypothesis until customer interviews, so no revenue figure. The TUSAŞ
+  HANGAR BİGG rules of 17 Nov still bind under them: never a bare
+  "İHA"/"UAV" (it reads as a quadcopter), no "long/high endurance" class
+  name, "termal verisi" not "planör verisi", flight *duration* never range,
+  no diverting from the mission for a thermal, no internet and no extra
+  hardware on the aircraft — maps are made before flight and handed to the
+  GCS. It carries three kinds of figure and must keep them apart: published
+  third-party results (soaring flight tests, market reports, the Babadağ
+  flight count), each linked, with the bibliography in the appendix; our own
+  scores; and labelled assumptions (the 1 / (1 − f) calculator, the TRL
+  levels, the canvas).
+- **The appendix is closed `<details>` panels**: the horizon table, the
+  flight-time calculator, the chronology and the references — "show the
+  20%". `useOpenTargetDetails` opens a panel when a link or a loaded URL
+  points into it (`#horizon` from the chronology's ThermalSense row). Its
+  first version read `id && getElementById(id)`, which is `''` with no hash,
+  and `''?.closest` threw and blanked the whole page: test it with and
+  without a hash.
+- **Its colours are the map's, and so are the map app's** (1 Dec 2026, the
+  founder asked for stronger colour, less of a template look, and one palette
+  for both pages): cobalt `#1554f0` for a clear thermal day, navy, and the
+  heat ramp of `services/thermalColor.js`. The raw values live once, in
+  `src/theme/brand.css` (`--ts-*` primitives), imported by both entry points;
+  `index.css` and `landing.css` only map roles onto them, so neither writes a
+  brand hex. `docs/brand-guidelines.md` is the human-readable source (palette,
+  contrast, type, voice, tones, buttons): change a colour in both. The map
+  legend's gradient is the real ramp now; it used to be an approximation
+  (`20,180,255 → 80,255,80 → …`) that matched no cell on the map. The cover's ground,
+  `HeatBand`, is a strip of cells drawn with `thermalRGB` itself. Sections
+  take a tone class (`tone-sky`, `tone-night`, `tone-heat`, or none for the
+  page) that only redefines the tokens, so a new section picks a tone and
+  needs no colours of its own. No slide counters and no tracked capitals:
+  both read as a template, and Turkish uppercasing turns "Windy" into
+  "WİNDY".
+- **Team, contact and organisation names are data, chosen by the founders
+  on 1 Dec 2026**: `TEAM` and `CONTACT_EMAIL` in `Landing.jsx` (the 5–10
+  minute feedback call is a `mailto:`); the target organisations are lists
+  in `strings.js` (`pg*Items`). The competition matrix keeps product names in
+  their own casing: Turkish `text-transform: uppercase` turns "Windy" into
+  "WİNDY".
 - **The horizon table is the ledger, copied.** `HORIZONS` in `Landing.jsx`
   is `/verification/summary?days=30` from the live node on 17 Nov 2026. It
   shows what the ledger shows: whether/when-there-is-lift (pooled AUC) holds
@@ -861,21 +986,27 @@ links keep working; the landing page links to both.
   15 min. The 6 h row reads "being measured" until 360 (added to
   `LEDGER_HORIZONS_MIN` that day) has results — never fill it with a guess.
 - **No figure on it claims how much ThermalSense extends endurance** — that
-  is unmeasured, and the page says so. The calculator is `1 / (1 − f)` on a
+  is unmeasured, and the page says so. The cover headline "Termallerle iki kat
+  uzun uçun" (1 Dec 2026, the founder asked for bolder, minimal copy) is a
+  claim about thermals: 2× sits inside the published 1.6×–4.3×, and
+  `coverNote` under it gives that range and says the map's own share is
+  measured in the field trial. Keep the note with the headline. The calculator is `1 / (1 − f)` on a
   stated assumption; the map's effect on f is presented as the hypothesis the
   pilot project would measure. Keep it that way: a defence buyer will ask for
   the source of every number.
 - **Its numbers are copies.** The scores (16 Nov 2026 run, below) are written
   out in `Landing.jsx` `SCORES` and in `landing/strings.js` (`scoreMeta`,
-  `scoreHonest`); the horizon table in `HORIZONS`; market figures and prices
-  in `strings.js` with their sources in its header. Re-measure one here and change it there. "Better than any
+  `scoreHonest`); the horizon table in `HORIZONS`, and the cover's
+  0.69–0.72 (`proof3Fig`) is its pooled range from 15 min to 2 h; market
+  figures and prices in `strings.js` with their sources in its header.
+  Re-measure one here and change it there. "Better than any
   single input" is a point-estimate statement — the sun-angle baseline's
   interval overlaps the model's.
-- **Section 08 is a sourced chronology of the field** (added 20 Nov 2026):
-  `TIMELINE` in `Landing.jsx`, 17 publications from 1980 to Aug 2026 in
+- **The appendix holds a sourced chronology of the field** (added 20 Nov
+  2026): `TIMELINE` in `Landing.jsx`, 17 publications from 1980 to Aug 2026 in
   four tracks (physics, in-flight soaring control, maps from flight data, AI
-  weather), then one ThermalSense row that links up to sections 05 and 07
-  rather than repeating figures. Each source with a `cite` is appended to the
+  weather), then one ThermalSense row that links to the product slide and the
+  horizon table rather than repeating figures. Each source with a `cite` is appended to the
   bibliography (`BIBLIOGRAPHY`); one without must already be in `REFS`, and a
   dev build warns otherwise. The "frontier" lines (`fr*`) claim only what that
   survey did *not find* — never that nobody does it. Two dates were left out
@@ -885,7 +1016,12 @@ links keep working; the landing page links to both.
 - **Its copy lives in `landing/strings.js`, not `i18n/strings.js`**, so the
   map app's bundle does not carry a page of prose. Invariant 5 still holds: no
   string in a component, every key in both languages. A dev build warns in the
-  console on a missing key.
+  console on a missing key, which nobody saw when a scripted edit on 1 Dec
+  2026 deleted 221 English keys at once (a lazy regex matched from one
+  value's ending to a later one); the page fell back to Turkish and rendered
+  without an error. `tests/test_landing_strings.py` now fails on any key or
+  list-length mismatch. Edit that file by key, line by line, never with a
+  regex that can span values.
 - **`--mono` (B612 Mono) is Latin-only** — no ğ, ş or İ. It is for figures;
   translated text set in it falls back glyph by glyph. Decimals are set in the
   tabular sans instead, because a monospaced Turkish decimal comma reads as
@@ -923,9 +1059,22 @@ ledger does, by recording forecasts before their time and checking them after.
   never those of `supported` forecasts — they are the gallery.
 - **Read a single `supported` with care:** one climb lands in the top 20% by
   chance one time in five. The claim is the per-horizon summary, not examples.
-- **Known gap:** scoring reads the hot DB only. If the app is down past
-  `BEACON_RETENTION_DAYS`, those forecasts score `no_observation_data`; reading
-  the Parquet archive instead is the obvious next step.
+- **A window the hot DB has purged is read from the Parquet archive** (since
+  26 Nov 2026; `archive.window_beacons`). Before that, a forecast left unscored
+  past `BEACON_RETENTION_DAYS` (the app down, the job behind) scored
+  `no_observation_data`. Now it scores against the archive whenever every UTC
+  day its window touches is archived, with the same filters as the SQL query,
+  and its metrics carry `observed_from: "archive"`. Windows are read one day
+  at a time: whether the feed was alive comes from streaming the timestamps,
+  and only labelable soaring rows are kept in memory. Only a window that
+  neither source holds is `no_observation_data`, which includes the days
+  missing from the archive. A day file the archive cannot read gives
+  `archive_unreadable`. That outcome is final like every other: left
+  unscored, those forecasts would come first in every 500-forecast batch and
+  hold up the rest. The archive keeps lat, lon, alt and vario as float32. A
+  parity test pins the two sources to the same outcome on the same beacons,
+  but a vario within float32 rounding of a threshold could still be labelled
+  differently. Rules are unchanged, so `RULES_VERSION` stays 1.
 
 **Sky and local clock** (`weather.condition`, `is_day`, `utc_offset_s`,
 `timezone` in `/predict`, and `/weather`): `weathercode` and `is_day` ride in
@@ -969,11 +1118,19 @@ legend). MSG at 0°, 15 min, ~3 km at nadir, infrared, so it works at night,
 which GeoColour did not. Its disc ends near ±75° longitude: no clouds are
 drawn over the Americas, which means unknown, not clear. The illustration is
 a lattice of `CLOUD_PUFF_PX` anchored in world pixels (so it does not shimmer
-on a pan): each cloudy node becomes a three-lobed puff for low tops, a flat
-translucent ellipse for mid tops, and a veil with cirrus streaks for high
-tops, with a soft navy ground shadow — flat light shapes with a thin dark rim,
-like the map's other marks, and like them not themed. Observed, never
-forecast; the sidebar says so when the slider is ahead. Traps:
+on a pan): each cloudy node becomes a heap (a dome and six turrets) for low
+tops, a soft translucent sheet with a faint dapple for mid tops, and a veil
+with tapering cirrus fibres for high tops. Since 22 Nov 2026 they are drawn
+as seen from above and lit from the north-west, the hillshade convention:
+shaded lobe sprites, the heap's south-east edge darkened as a whole, feathered
+edges and no outline, and a soft navy ground shadow that falls further and
+fainter the higher the cloud. The first version was flat shapes with a thin
+dark rim, like the map's other marks; on satellite imagery it read as
+stickers. Colours are muted rather than paper-white so a deck does not
+outshine the imagery, and are not themed. The sidebar key draws from the same
+`COLOURS` and keeps a faint rim, or a white heap vanishes on the light
+sidebar. Observed, never forecast; the sidebar says so when the slider is
+ahead. Traps:
 - **Always send `time=`.** Without it the server answers "latest" with
   `max-age=604800`, and a test request came back a sunlit scene during the
   Turkish night — a cached render, not the current frame. The newest time is
@@ -996,13 +1153,14 @@ forecast; the sidebar says so when the slider is ahead. Traps:
 The deployment target is 2 vCPU / 896 MB, and most odd-looking choices come from it.
 
 - `PREDICT_CONCURRENCY=1` — predictions are queued, not parallelised. Each is
-  core-bound and holds ~30 MB; `asyncio.to_thread` would otherwise hand out
-  `min(32, cpu_count+4)` threads, each spawning its own OpenMP pool.
+  core-bound and holds ~30 MB; without the semaphore every request would get a
+  thread at once, each spawning its own OpenMP pool.
 - `XGB_FIT_THREADS=1` (the background job yields cores), `XGB_PREDICT_THREADS`
   takes all of them.
-- `mem_limit: 1536m` on the app service — a blast radius, not a target. It
-  was 700m from the 896 MB box until 19 Nov 2026; see the note at the end of
-  this section.
+- `mem_limit: 2560m` on the app service. It was 700m from the 896 MB box
+  until 19 Nov 2026, 1536m until 23 Nov and 3584m until 22 Dec; see the notes
+  at the end of this section. The host keeps ~1.3 GB, so a leak restarts the
+  container instead of starving sshd.
 - **Retention is now eviction, not deletion.** `_archive_job` writes every
   completed day to `ARCHIVE_DIR` as Parquet before `_purge_job` deletes it, and
   `purge_old_beacons` refuses to delete past the unbroken archived prefix — an
@@ -1039,8 +1197,9 @@ The deployment target is 2 vCPU / 896 MB, and most odd-looking choices come from
   records and the file is rewritten only when it passes twice the bound.
   Measured on a copy of the node's cache: point cache 196 → 56 MB, a flush
   1.0 s → 0.13 ms, start-up load 0.95 → 0.18 s. Sizes are under
-  `terrain.cached` in `/training/status`. The full-resolution grids
-  (`_hires_cache`, `TERRAIN_HIRES_CACHE` 16 × ~1.3 MB) are bounded and
+  `terrain.cached` in `/training/status`, beside the 3D view's relief grids
+  (`TERRAIN_RELIEF_CACHE`, 32 × 40 KB). The full-resolution grids
+  (`_hires_cache`, `TERRAIN_HIRES_CACHE` 64 × ~1.3 MB) are bounded and
   reported there too, and memory-only on purpose: one per centre on disk would
   be ~2 GB a day. The old `points.json` is imported
   once and then left alone, because the previous image still reads it.
@@ -1056,9 +1215,87 @@ The deployment target is 2 vCPU / 896 MB, and most odd-looking choices come from
   restart), 593 MB cgroup peak during the terrain fill-in, Caddy 23 MB, the
   host's own processes ~750 MB, page cache 2.6 GB. At the new cap ≥ 1.6 GB of
   page cache is left for the beacon DB. Do not lift the cap entirely: the
-  18 Sep outage was the host starving, not the container. The other limits
-  (`_MAX_BUFFER`, retention, `PREDICT_CONCURRENCY`) have still not been
-  re-derived for the larger box.
+  18 Sep outage was the host starving, not the container.
+- **Re-derived for the 3.9 GB box on 23 Nov 2026.** Measured on the node, 24 h
+  after a restart: the cgroup sat at its 1536m cap (`memory.events` max
+  40,238) with 758 MB anon and ~690 MB of page cache for a 5.0 GB DB; of
+  7.6 GB read from disk that day 6.2 GB were refaults — pages cached,
+  dropped for room, read again — while the host had 2.4 GB available. And the
+  DEM reader had downloaded 15,716 blocks (31 GB) by 19:37 UTC: its 8 decoded
+  blocks (32 MB, sized for 1 GiB) held less than one cycle, and the sampler
+  comes back to the same sites every five minutes. Replaying three archive
+  days (21 Sep, 4 Oct, 5 Nov) through the sampler and the ledger
+  (`python -m evaluation.cache_replay <day> ...`) reproduced that count
+  (16,554 for 4 Oct) and sized the fix: a second tier of
+  *compressed* block bodies (`dem_client._raw`, `DEM_RAW_CACHE_MB` 384,
+  ~170 blocks at ~2.2 MB; a decode is ~18 ms) downloads 84–89% fewer, where
+  the same blocks decoded would need 1 GB; `TERRAIN_HIRES_CACHE` 16 → 64
+  rebuilds 34–43% fewer grids (128 would add 4–9% for 83 MB more).
+  `TERRAIN_GRID_CACHE` stays 64: a miss reads a 1 KB file. `mem_limit` went
+  to **3584m** by the owner's decision (2560m was proposed): ~1.2 GB anon,
+  the rest DB cache. **That cap no longer protects the host:** it leaves
+  ~280 MB against the host's own ~750 MB, so anon growth — a leak, a runaway
+  job — would push sshd and the Azure agent into swap before the cgroup's
+  OOM killer fires, which is the 18 Sep outage. Page cache alone cannot do
+  that; the kernel reclaims it. If `memory_mb.cgroup.anon` climbs past
+  ~2 GB, go back to 2560m (host keeps ~1.3 GB) — it did, see the 22 Dec
+  entry below. Check it
+  held with `/training/status` → `terrain.copernicus.blocks` (downloads
+  today), `terrain.cached.dem` and `memory_mb` (process RSS, cgroup
+  anon/file, refaults, times at max), which exist for exactly this — the
+  first re-derivation needed ssh and the kernel's own files.
+  **Looked at and left alone:** `_MAX_BUFFER` (91k of 200k
+  rows used), `BEACON_RETENTION_DAYS` (the archive holds the rest; a longer
+  window only grows the DB the cache cannot hold), `PREDICT_CONCURRENCY`
+  (CPU-bound on 2 cores, RAM does not help), `NIGHTLY_SEED_LIMIT` (it binds —
+  2,103 rows scanned — but its wall clock, 20 of 30 min, binds next, so
+  re-measure the seed's duration with the warmer caches before raising it),
+  `MAX_SAMPLE_GRIDS` (binds at 60, but it costs Open-Meteo calls and time,
+  not RAM).
+- **2.4 GB of anonymous memory on 22 Dec 2026, of which ~1.1 GB was meant to be
+  there.** Read live, 17 days after the last deploy. The caches were measured
+  on a PC at the node's sizes:
+
+  | | MB |
+  |---|---|
+  | the process itself (live, just after the 4 Dec restart) | 330 |
+  | compressed DEM blocks (`DEM_RAW_CACHE_MB`) | 383 |
+  | full-resolution grids | 79 |
+  | archived weather kept as dicts (40,000 h assumed) | 68 |
+  | training buffer, 142k rows | 57 |
+  | aircraft trails, 280 × 600 points | 52 |
+  | terrain points 51, decoded DEM 32, elevation grids 19, other 4 | 106 |
+  | **reported by nothing** | **~1,300** |
+
+  The last line, split by when it appeared. Only the third is explained by a
+  measurement; the first two are the likeliest reading of three live figures:
+  - **~300 MB within a day of a restart** (the 27 Nov reading): freed memory
+    glibc did not give back. Too quick for the next one to explain.
+  - **~670 MB over the next 17 days**, ~40 a day. XGBoost's copies of retired
+    models can reach ~60 a day, if Linux never gives a new model an old one's
+    address. Windows nearly always does, so there the same code levels off.
+  - **~330 MB the night `/verification/summary?days=30` was read.** It decoded
+    every outcome before using any: 8× the stored JSON, over 1 GB for one
+    public GET (`vmhwm` 2,413 → 3,188).
+
+  Fixed: `in_own_thread`; the summary reads 500 outcomes at a time (128 → 8 MB
+  on 15 MB of JSON, output identical byte for byte); archived weather is an
+  index (0.12 KB an hour) plus the 5,000 hours last used; `predict()` reuses one
+  work array instead of copying 10 MB fifty times (~10% faster on a PC); and `MALLOC_*`
+  in the Dockerfile stops glibc raising its own thresholds. **None of it has run
+  on Linux yet, and only Linux can show the last one.** After a deploy read
+  `/training/status`: `memory_mb.heap.held_free` growing is the allocator;
+  `heap.in_use` growing with the caches full (`terrain.cached`,
+  `meteo_api.cached`, `feed.in_memory`) is something still holding on.
+  Expect 1.0–1.3 GB at rest, and up to ~1.9 GB in summer: 600-point trails for
+  the 2,200 aircraft of a July afternoon are ~400 MB, kept while a map is open.
+- **`mem_limit` went back to 2560m with that fix, by the rule above** (the
+  owner's decision, 22 Dec 2026). **Change it only through a deploy:**
+  `docker compose up -d` replaces the container, so the new process meets the
+  new cap at ~330 MB, while `docker update` applies it to a running one that may
+  already be over. If something still grows 40–60 MB a day, 2560m turns it into
+  a restart every three weeks or so; 3584m would have turned it into the 18 Sep
+  outage. Do not go lower: summer needs ~1.9 GB plus room for the DB cache.
 
 **Upstream ceilings:** Copernicus DEM has no key and no quota (the terrain
 default); OpenTopoData 1000 calls/day and 1 req/s, now only the fallback — as
@@ -1098,7 +1335,9 @@ separate x and y pixel sizes.
   thermal base is AGL (`thermal_top_agl` is a height above the surface, in
   50 m steps) with its MSL equivalent over the grid's mean terrain. Two bare "m" figures side by side
   read as comparable and were not — the mentor review asked exactly this.
-  The GeoJSON export's `thermal_base_m` is still AGL and still unlabelled.
+  The GeoJSON export does the same: `thermal_base_agl_m` and
+  `thermal_base_msl_m` (renamed from the unlabelled `thermal_base_m` on
+  26 Nov 2026). Either is `null` when there is no estimate.
 - Map labels come from Esri's `Reference/World_Boundaries_and_Places` layer,
   not CARTO. Requested without a key, CARTO's `voyager_only_labels` tiles now
   return no labels and "API KEY REQUIRED" across each one (seen 15 Nov 2026),
@@ -1108,9 +1347,12 @@ separate x and y pixel sizes.
 - `ENABLE_LANDCOVER` is off by default. The plumbing is complete and tested, but
   measured through `evaluation/` the change moves the within-group score by −0.04
   to +0.02 depending only on the CV fold seed. Flipping it on requires a retrain
-  — the columns change meaning, not width. **Bound its cache first:**
-  `landcover_client._grid_cache` is still a plain dict that keeps one stack per
-  grid centre forever, the same shape as the terrain leak of Nov 2026.
+  — the columns change meaning, not width. Its grid cache is bounded
+  (`LANDCOVER_GRID_CACHE`, 256 stacks of ~2 KB, least recently used first,
+  since 26 Nov 2026) and reported under `landcover` in `/training/status`.
+  Before that it kept one stack per grid centre forever, the shape of the
+  terrain leak of Nov 2026, though at ~2 KB a stack, not 316 KB. Its disk copy
+  is still one small `.npy` per centre, kept forever.
 
 ## Housekeeping
 
