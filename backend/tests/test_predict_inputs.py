@@ -40,7 +40,9 @@ def _patch_predict_deps(monkeypatch, terrain):
         return []
 
     class _Model:
-        def predict(self, features):
+        is_loaded = False
+
+        def predict(self, features, site=None):
             n = features.shape[0]
             return np.full(n, 0.4), np.full(n, 0.1)
 

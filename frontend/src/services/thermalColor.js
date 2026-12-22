@@ -5,15 +5,14 @@
 // so a cell and the column standing on it are the same colour.
 //
 // The breaks are set by what the model actually returns, not by the 0-1 range
-// it could. Since 27 Nov 2026 the backend serves calibrated probabilities: the
-// fit's class weighting is taken back out (ThermalModel.calibrate), so a cell
-// at 20% is one where, of the aircraft the training labels count (climbing in
-// a turn, or flying straight and sinking), about a fifth would be climbing —
-// which the forecast ledger checks. Before that every value carried ~3× its
-// odds, and the breaks sat at 35% and 65%. They moved to 15% and 35%, where
-// those two land under the correction, so a map looks much as it did: on 307
-// ledger grids the share of cells above each break went 53% → 52% and
-// 17% → 18%. The ramp saturates at 75%, where the old 90% lands.
+// it could. The backend serves percentages fitted to scored forecasts
+// (data/calibration.py): a cell at 20% is one where, of the aircraft the
+// training labels count (climbing in a turn, or flying straight and sinking),
+// about a fifth would be climbing. Of the cells flown and scored in Nov-Dec
+// 2026, one in a hundred read above 46%. Until then the numbers were about
+// twice as high, with the breaks at 35 and 65% and full red at 100%. These put
+// the same colours on the same share of those cells, so a map looks much as it
+// did.
 //
 // Only an exact zero is skipped, which is what the night guard sends; a low
 // probability is drawn, in the "low" colour. (Measured 15 Nov 2026: a 5%
@@ -21,11 +20,11 @@
 // scan looked like no scan.)
 
 /** Blue below this, green to yellow up to RAMP_HIGH. */
-export const RAMP_LOW  = 0.15;
+export const RAMP_LOW  = 0.17;
 /** Yellow to red from here up to RAMP_FULL. */
-export const RAMP_HIGH = 0.35;
+export const RAMP_HIGH = 0.30;
 /** Fully red and fully opaque from here. */
-export const RAMP_FULL = 0.75;
+export const RAMP_FULL = 0.45;
 
 /** [r, g, b], 0-255, for a probability. */
 export function thermalRGB(p) {

@@ -63,7 +63,9 @@ def _patch_predict(monkeypatch, meteo, gliders=()):
         return list(gliders)
 
     class _Model:
-        def predict(self, features):
+        is_loaded = False
+
+        def predict(self, features, site=None):
             n = features.shape[0]
             return np.full(n, 0.3), np.full(n, 0.05)
 
@@ -114,7 +116,7 @@ def _prediction(hot_corner=True, fallback=False, horizon_min=120):
         "meteo_fallback": fallback,
         "heatmap": heat.ravel(), "model_heatmap": heat.ravel(),
         "heatmap_std": np.zeros(N * N),
-        "fusion_weight": 0.0, "no_insolation": False,
+        "fusion_weight": 0.0, "no_insolation": False, "correction": None,
     }
 
 
@@ -172,6 +174,29 @@ def test_forecasts_cannot_be_edited_or_deleted(tmp_path):
     with pytest.raises(sqlite3.DatabaseError, match="immutable"):
         con.execute("DELETE FROM forecasts WHERE id = ?", (fid,))
     con.close()
+
+
+def test_a_forecast_records_how_its_percentages_were_made(tmp_path):
+    """The nightly fit needs both, and a fallback map was never corrected."""
+    con = ledger.connect(tmp_path / "ledger.db")
+    ids = [ledger.record_forecast(con, "t", 46.0, 10.0, 60, {**_prediction(), "correction": c},
+                                  np.full(N * N, 0.5), "v1", [], GRID_RES, transform="map-1")
+           for c in ((-1.2, 0.7), None)]
+    got = con.execute("SELECT transform, cal_a, cal_b FROM forecasts WHERE id IN (?,?)", ids).fetchall()
+    con.close()
+    assert got == [("map-1", -1.2, 0.7), ("map-1", None, None)]
+
+
+def test_a_ledger_from_before_those_columns_gains_them_and_keeps_its_rows(tmp_path):
+    con = sqlite3.connect(tmp_path / "ledger.db")
+    con.executescript(ledger._SCHEMA)                 # as an older image made it
+    con.execute("INSERT INTO forecasts VALUES (7,'i','t',60,'s',0,0,0,0,0,0,0,0,0,0,'v',0,0,0,0.5,'{}','[]')")
+    con.commit()
+    con.close()
+    for _ in range(2):                                # and opening it again changes nothing
+        con = ledger.connect(tmp_path / "ledger.db")
+        assert con.execute("SELECT id, peak, transform, cal_a FROM forecasts").fetchall() == [(7, 0.5, None, None)]
+        con.close()
 
 
 def test_climbs_in_the_hotspot_support_the_forecast(tmp_path):

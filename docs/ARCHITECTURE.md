@@ -17,7 +17,7 @@ The whole backend is **one Python process** with three concurrent actors:
 |---|---|---|
 | **Event loop** | uvicorn / FastAPI | HTTP endpoints, the `/ws/live` sockets |
 | **APRS thread** | daemon thread started in `lifespan` | the TCP socket to `aprs.glidernet.org`, the `_live_gliders` dict, the beacon ring buffers |
-| **APScheduler** | asyncio scheduler on the same loop | retrain every 300 s, beacon purge, cache flush, disk guard |
+| **APScheduler** | asyncio scheduler on the same loop | retrain every 300 s, beacon archive and purge, past-flight counts, forecast ledger, nightly percentage refit, cache flush, disk guard |
 
 The APRS thread and the event loop share **module-level mutable state** in
 `data/ogn_client.py`. That is why `--workers 1` is not a default but a
@@ -172,19 +172,33 @@ retrain — the columns change meaning, not width.
 columns are never perturbed. The returned mean is the heatmap and the standard
 deviation is the uncertainty band.
 
-Two things sit around the model output:
+Three things sit around the model output, in this order:
 
-**The terrain multiplier.** The classifier is fitted on grid-*centre* samples
-only, so it carries no spatial signal of its own — without a correction the
-heatmap would be uniform across every cell. `_terrain_multiplier` supplies it
-from three hand-tuned terms: south-facing aspect (0.5–1.0), slope steepness
-(1.0–1.4), and moderate elevation (1.0–1.25).
+**What is known about the place.** Two terms are added to the log-odds of the
+model's chance in every cell. *Hill position* is how far the cell stands above
+the mean of a ring 2.5 km out (`tpi_2500`). *Past flights*
+(`data/site_history.py`) is how often aircraft climbed there on earlier days
+rather than only sank: one vote per aircraft, ~200 m square and day, counted
+once per archived day into `site_history.db` and smoothed at 200 m and 1 km. A
+cell nobody has flown over gets exactly zero. Added in log-odds, the same
+evidence moves a cell equally far on a strong day and on a weak one. Until
+22 Dec 2026 a hand-written formula (south-facing × steep × high) multiplied the
+output instead.
 
-**The physics fallback.** With no model loaded, probability comes from CAPE,
-solar GHI and CIN directly, times the same terrain multiplier. It yields
-realistic 0.32–0.88 values with real weather — which is the diagnostic worth
-remembering: **a blank map means an HTTP 500, not the fallback.** The usual cause
-is a feature-width mismatch between `FEATURE_COUNT` and the saved model.
+**Live thermals.** Clusters of gliders circling right now are blended in, with a
+weight that fades to nothing an hour ahead.
+
+**The percentage.** The fit weights climbs up to half its rows, so raw outputs
+read about twice too high. `calibrate()` ends every map with
+`sigmoid(a + b · logit(score))`, where a and b are fitted to what the forecast
+ledger's past forecasts turned out to be (`data/calibration.py`, refitted
+nightly). It is monotone: it changes the numbers, never the ranking.
+
+**The physics fallback.** With no model loaded, the chance comes from CAPE, solar
+GHI and CIN directly: one value for the whole grid, to which the same two terms
+about the place are added. The diagnostic worth remembering: **a blank map means
+an HTTP 500 or no sunlight, not the fallback.** The usual cause is a
+feature-width mismatch between `FEATURE_COUNT` and the saved model.
 
 Cost, measured on the deployed 2-vCPU VM: 50 passes over 40,401 rows is ~2M row
 scorings per request, 0.48–0.53 s warm and ~2.4 s cold. The cold case is a
@@ -358,8 +372,8 @@ It answers questions the live gate structurally cannot:
 - Scores are comparable **across runs, variants and days**, because every
   candidate meets identical rows.
 - **Baselines are scored alongside the model.** If XGBoost cannot beat the
-  terrain heuristic it is already multiplied by, it is not earning its place —
-  and nothing in the codebase reported that before.
+  shape of the ground alone, it is not earning its place — and nothing in the
+  codebase reported that before.
 
 Two candidate features live here and are not yet in the served matrix:
 

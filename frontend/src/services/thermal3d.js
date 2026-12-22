@@ -384,9 +384,9 @@ export function composeGround(rel, frame, imagery, heatmap, gridMeta) {
 
 const HOTSPOT_BLOCK = 8;       // cells per side, ~400 m: about a thermal's catchment
 const MAX_COLUMNS   = 14;
-// The probability at which a column and its bubbles are fully opaque. It was
-// 0.5 before the backend calibrated its output (27 Nov 2026); 0.25 is where
-// 0.5 lands under that correction, so the same column draws as it did.
+// The probability at which a column and its bubbles are fully opaque: where
+// the 0.5 of the old, uncorrected scale lands (see thermalColor.js), so the
+// same column draws as it did.
 const OPAQUE_AT     = 0.25;
 
 /**

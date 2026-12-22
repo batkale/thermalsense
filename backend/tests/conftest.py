@@ -132,3 +132,19 @@ def _ledger_in_tmp(tmp_path, monkeypatch):
     main = sys.modules.get("main")
     if main is not None:
         monkeypatch.setattr(main, "LEDGER_DB_PATH", path, raising=False)
+
+
+@pytest.fixture(autouse=True)
+def _site_history_in_tmp(tmp_path, monkeypatch):
+    """And the site history, seed included: a test map must not read past climbs
+    from a developer's machine, nor a purge job count a test's day into them."""
+    import config
+    monkeypatch.setattr(config, "SITE_HISTORY_DB", tmp_path / "site_history.db")
+    monkeypatch.setattr(config, "SITE_HISTORY_SEED", tmp_path / "site_history_seed.npz")
+
+
+@pytest.fixture(autouse=True)
+def _calibration_in_tmp(tmp_path, monkeypatch):
+    """And the fitted percentages."""
+    import config
+    monkeypatch.setattr(config, "CALIBRATION_PATH", tmp_path / "calibration.json")

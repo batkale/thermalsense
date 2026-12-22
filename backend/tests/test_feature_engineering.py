@@ -81,8 +81,8 @@ def test_slope_inclined_grid():
 def test_aspect_points_downhill(build, expected_aspect):
     """
     Aspect must be the compass bearing the slope faces (row=north, col=east).
-    Negating only the east gradient mirrors north and south, which makes the
-    terrain multiplier boost shaded slopes instead of sun-facing ones.
+    Negating only the east gradient mirrors north and south, which hands the
+    model shaded slopes as sun-facing ones.
     """
     n = 5
     r, c = np.meshgrid(np.arange(n), np.arange(n), indexing="ij")

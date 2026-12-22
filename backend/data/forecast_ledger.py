@@ -51,9 +51,9 @@ What a single "supported" means
 Little on its own.  With one observed climb, a map with no skill at all lands it
 in the top 20% one time in five.  The horizon summary therefore reports, per
 horizon, a within-forecast pairwise score with a bootstrap interval for the
-served map, the model alone, terrain alone and persistence, plus the hotspot
-hit rate against its chance level.  Examples are for showing; the summary is
-the claim.
+served map, the model alone, "terrain" (hill position and past flights, no
+model) and persistence, plus the hotspot hit rate against its chance level.
+Examples are for showing; the summary is the claim.
 """
 
 from __future__ import annotations
@@ -142,10 +142,26 @@ CREATE INDEX IF NOT EXISTS idx_out_status ON outcomes(status);
 """
 
 
+# How a forecast's percentages were made: the model's SERVED_TRANSFORM and the
+# (a, b) of its last step (NULL on the physics fallback, which is not
+# corrected).  data/calibration.py fits on them.  Added to an existing table,
+# which the triggers allow: older rows read NULL, and an older image after a
+# rollback simply does not write them.
+_ADDED = (("transform", "TEXT"), ("cal_a", "REAL"), ("cal_b", "REAL"))
+
+
 def connect(path: Path | str) -> sqlite3.Connection:
     Path(path).parent.mkdir(parents=True, exist_ok=True)
     con = sqlite3.connect(str(path), timeout=30)
     con.executescript(_SCHEMA)
+    have = {r[1] for r in con.execute("PRAGMA table_info(forecasts)")}
+    for name, kind in _ADDED:
+        if name not in have:
+            try:
+                con.execute(f"ALTER TABLE forecasts ADD COLUMN {name} {kind}")
+            except sqlite3.OperationalError as exc:     # another job got there first
+                if "duplicate column" not in str(exc):
+                    raise
     return con
 
 
@@ -188,9 +204,9 @@ def model_version(model) -> str:
     Hashing is ~10 ms for a 1 MB booster and is cached on object identity: a
     promotion replaces the object, so a new model always gets a new hash.
 
-    The model's SERVED_TRANSFORM goes into the hash too.  The same booster
-    served before and after the calibration of 27 Nov 2026 drew different
-    numbers, and a forecast's version has to say which.
+    The model's SERVED_TRANSFORM goes into the hash too: the same booster draws
+    a different map once what is added to it changes, and a forecast's version
+    has to say which.
     """
     global _version_cache
     clf = getattr(model, "model", None)
@@ -237,30 +253,38 @@ def choose_sites(gliders: list[dict], fixed: list[tuple[str, float, float]],
 
 
 def record_forecast(con: sqlite3.Connection, site: str, lat: float, lon: float,
-                    horizon_min: int, p: dict, terrain_mult: np.ndarray | None,
-                    version: str, thermals: list[dict], grid_res: float) -> int:
-    """Write one forecast (from main.compute_prediction) and its pooled grids."""
+                    horizon_min: int, p: dict, place: np.ndarray | None,
+                    version: str, thermals: list[dict], grid_res: float,
+                    transform: str | None = None) -> int:
+    """
+    Write one forecast (from main.compute_prediction) and its pooled grids.
+
+    place is the map with no model and no weather in it, 0 to 1 per cell: hill
+    position and past flights.  It is the "terrain" baseline in every summary
+    (until 22 Dec 2026 that was the hand-written terrain formula).
+    """
     rows, cols = p["rows"], p["cols"]
     served = pool(np.asarray(p["heatmap"], float).reshape(rows, cols))
     model_only = pool(np.asarray(p["model_heatmap"], float).reshape(rows, cols))
-    terr = (pool(np.asarray(terrain_mult, float).reshape(rows, cols))
-            if terrain_mult is not None else np.zeros_like(served))
+    terr = (pool(np.asarray(place, float).reshape(rows, cols))
+            if place is not None else np.zeros_like(served))
     elev = pool(np.asarray(p["terrain"], float))
     m = p["meteo"]
     meteo = {k: (round(float(v), 3) if isinstance(v, (int, float)) else v)
              for k, v in m.items()}
+    cal_a, cal_b = p["correction"] or (None, None)
     cur = con.execute(
         """INSERT INTO forecasts (issued_at, target_at, horizon_min, site, lat, lon,
                grid_lat, grid_lon, radius, grid_res, rows, cols, alt_amsl, alt_agl,
                model_version, meteo_fallback, no_insolation, fusion_weight, peak,
-               meteo, thermals)
-           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+               meteo, thermals, transform, cal_a, cal_b)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
         (_iso(p["issued_at"]), _iso(p["target_at"]), int(horizon_min), site, lat, lon,
          p["grid_lat"], p["grid_lon"], p["radius"], grid_res, rows, cols,
          float(p["alt_amsl"]), float(p["alt_amsl"] - p["terrain_mean"]),
          version, int(bool(p["meteo_fallback"])), int(bool(p["no_insolation"])),
          float(p["fusion_weight"]), float(np.max(served)) if served.size else 0.0,
-         json.dumps(meteo), json.dumps(thermals)),
+         json.dumps(meteo), json.dumps(thermals), transform, cal_a, cal_b),
     )
     fid = cur.lastrowid
     con.execute(

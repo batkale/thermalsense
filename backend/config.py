@@ -186,6 +186,14 @@ DB_PATH           = DATA_DIR / "data" / "ogn_history.db"
 ARCHIVE_DIR       = Path(os.getenv("THERMALSENSE_ARCHIVE_DIR",
                                    DATA_DIR / "archive" / "beacons")).resolve()
 
+# Where gliders have climbed before, counted per ~200 m square from the archive
+# (data/site_history.py).  A new volume starts from the seed that ships with the
+# image; after that every archived day is counted once.  A busy day takes under a
+# second on a laptop, so the budget only matters for a store's first run.
+SITE_HISTORY_DB       = DATA_DIR / "data" / "site_history.db"
+SITE_HISTORY_SEED     = Path(__file__).parent / "site_history_seed.npz"
+SITE_HISTORY_BUDGET_S = float(os.getenv("SITE_HISTORY_BUDGET_S", "120"))
+
 # How long beacons are kept before the retention job deletes them.  Without a cap
 # the DB grows without bound.
 #
@@ -390,3 +398,7 @@ LEDGER_METEO_CEILING  = int(os.getenv("LEDGER_METEO_CEILING", "8000"))
 # Grids are kept this long, except those of forecasts that came true, which are
 # the gallery.  The forecast record and its outcome are kept forever (~1 KB).
 LEDGER_GRID_KEEP_DAYS = int(os.getenv("LEDGER_GRID_KEEP_DAYS", "30"))
+# The two numbers that turn the map's score into the percentage people read,
+# refitted every night to what the ledger's forecasts turned out to be
+# (data/calibration.py).  Delete the file to go back to the built-in ones.
+CALIBRATION_PATH      = DATA_DIR / "data" / "calibration.json"

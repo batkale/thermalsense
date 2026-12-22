@@ -23,11 +23,11 @@ admits, the train side of `holdout.split` only, the same early-stopping slice):
 
 Neither has seen any of day D.  Both score all of D's rows (both sides of the
 benchmark split — D is withheld by date, so the hash split has nothing left to
-protect) the way `_score_served` does, model output x terrain multiplier, and
-are compared within (day, 0.5deg cell, hour) units: `decision_ids`, the unit
-one heatmap ranks over.  The paired delta newer - older is taken over the same
-units, so how hard day D happens to be is common to both and cancels — which
-is exactly what the gate's own score, read day after day, cannot do.
+protect) the way `_score_served` does, and are compared within (day, 0.5deg
+cell, hour) units: `decision_ids`, the unit one heatmap ranks over.  The paired
+delta newer - older is taken over the same units, so how hard day D happens to
+be is common to both and cancels — which is exactly what the gate's own score,
+read day after day, cannot do.
 
 The answer is the pooled delta over all days.  A single day's interval spans
 only that day's units and is usually wide.
@@ -54,6 +54,7 @@ from collections import defaultdict
 import numpy as np
 
 from config import BUFFER_PATH
+from evaluation.evaluate import _terrain_multiplier, oof_scores, served_score
 from evaluation.holdout import (_BENCH_SALT, _EARLYSTOP_SALT, _HOLDOUT_MODULUS,
                                 _decode_cyclic, _mask_for, decision_ids,
                                 group_ids)
@@ -194,7 +195,7 @@ class Replay:
         return self._bare._score_served(model["clf"], X)
 
     def terrain(self, X: np.ndarray) -> np.ndarray:
-        return self._bare._terrain_multiplier(X)
+        return _terrain_multiplier(X)
 
 
 def run(X, y, seed: int = 0, gap: int = 7, min_units: int = 10,
@@ -261,11 +262,9 @@ def cv_reference_scores(X, y, rp: "Replay", pooled: dict, seed: int = 0,
     the replay, the difference is how much of that number a model only has
     when it has already seen the day it is asked about.
     """
-    from evaluation.evaluate import oof_scores
-
     oof = oof_scores(X, y, group_ids(X), lambda a: a, k=5, seed=seed)
     idx = pooled["idx"]
-    cv = oof[idx] * rp.terrain(X[idx])
+    cv = served_score(oof[idx], X[idx])
     yy, gg = pooled["y"], pooled["g"]
     return {"score": bootstrap_ci(cv, yy, gg, n_boot=n_boot, seed=seed),
             "new_minus_cv": paired_delta_ci(cv, pooled["new"], yy, gg,

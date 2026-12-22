@@ -15,8 +15,12 @@ Two properties make this able to answer questions the live gate could not:
   * every candidate meets the same benchmark rows, so scores are comparable
     across runs, across variants, and across days;
   * baselines are scored alongside the model.  If XGBoost cannot beat the
-    terrain heuristic it is already multiplied by, the model is not earning its
-    place — and nothing in the codebase previously reported that.
+    ground's own shape, the model is not earning its place — and nothing in the
+    codebase previously reported that.
+
+"Served" is the map's score without its site history (data/site_history.py):
+the rows scored here are themselves past flights, so with it in they would be
+ranked by their own labels.  What history adds is measured on the ledger.
 """
 
 import argparse
@@ -357,12 +361,32 @@ def _bare_model():
 
 
 def _terrain_multiplier(X: np.ndarray) -> np.ndarray:
-    """The heuristic production multiplies every model output by."""
-    return _bare_model()._terrain_multiplier(X)
+    """
+    The hand-written formula production multiplied every model output by until
+    22 Dec 2026: south-facing x steep x high, on the ~1.1 km terrain samples.
+
+    Kept as the baseline to beat, and because the finished experiments beside
+    this file (drift, energy budget, LST, blocks, objective) still score with
+    it, which is what reproduces their recorded numbers.  Before one of them is
+    re-run to decide something, give it served_score instead.
+    """
+    elev, slope, aspect = X[:, 2], X[:, _COL_SLOPE], X[:, _COL_ASPECT]
+    south = 0.75 + 0.25 * np.cos(np.radians(aspect - 180))   # 0.5-1.0
+    steep = np.clip(1.0 + slope / 45.0, 1.0, 1.4)
+    return south * steep * np.clip(1.0 + elev / 800.0, 1.0, 1.25)
+
+
+def served_score(raw: np.ndarray, X: np.ndarray) -> np.ndarray:
+    """A model's chances as the map ranks them: hill position added.
+
+    A 22-column buffer has no hill column, so there it is the model alone.
+    """
+    from models.thermal_model import hill_term, odds_line
+    return odds_line(raw, hill_term(X))[0]
 
 
 def _physics(X: np.ndarray) -> np.ndarray:
-    return np.asarray(_bare_model()._physics_fallback(X))
+    return served_score(_bare_model()._physics_fallback(X), X)
 
 
 def _fit(Xtr, ytr, Xes, yes):
@@ -520,19 +544,21 @@ def main() -> int:
 
     rows = [
         _row("constant (chance)", np.full(len(ye), 0.5), ye, ge),
-        _row("terrain_multiplier", _terrain_multiplier(Xe), ye, ge),
+        _row("old terrain formula", _terrain_multiplier(Xe), ye, ge),
         _row("physics_fallback", _physics(Xe), ye, ge),
         _row("cos_incidence alone", solar_column(Xe), ye, ge),
         _row("alt_agl alone", Xe[:, _COL_ALT_AGL], ye, ge),
     ]
+    if Xe.shape[1] >= FEATURE_COUNT:        # else 0.500: unknown, not measured
+        rows.insert(2, _row("hill position alone",
+                            served_score(np.full(len(ye), 0.5), Xe), ye, ge))
 
     served = {}
     for name in variants:
-        # Production multiplies the model output by the terrain heuristic, so
-        # that product is what has to be scored.  MC noise is deliberately not
-        # applied: it perturbs meteo columns, which are constant within a group,
-        # so it cannot change within-group ranking and only adds variance.
-        served[name] = scored[name] * _terrain_multiplier(Xe)
+        # MC noise is deliberately not applied: it perturbs meteo columns,
+        # which are constant within a group, so it cannot change within-group
+        # ranking and only adds variance.
+        served[name] = served_score(scored[name], Xe)
         rows.append(_row(f"xgb {name} (raw)", scored[name], ye, ge))
         rows.append(_row(f"xgb {name} (served)", served[name], ye, ge))
 
@@ -567,7 +593,7 @@ _MIN_REGION_GROUPS = 30
 
 def _report_regions(Xe, ye, ge, served: dict, n_boot: int) -> None:
     """
-    Model against the terrain heuristic, separately per region.
+    Model against the old terrain formula, separately per region.
 
     Groups never straddle a region (a group is one 0.5deg cell), so slicing rows
     by region slices groups cleanly and each regional score is a real
@@ -576,7 +602,7 @@ def _report_regions(Xe, ye, ge, served: dict, n_boot: int) -> None:
     reg = region_of(Xe)
     terrain = _terrain_multiplier(Xe)
     names = REGION_NAMES
-    print("\nby region (served model vs terrain_multiplier)")
+    print("\nby region (served model vs the old terrain formula)")
     print(f"{'region':10s} {'rows':>6s} {'pos':>5s} {'groups':>6s}   "
           + "   ".join(f"{v:>22s}" for v in served) + "   terrain   delta vs terrain")
     for name in names:
