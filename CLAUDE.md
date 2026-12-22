@@ -1120,6 +1120,18 @@ ledger does, by recording forecasts before their time and checking them after.
 - **Integrity:** SQLite triggers refuse UPDATE and DELETE on `forecasts`.
   Outcomes are a separate table. Only grids are pruned (`LEDGER_GRID_KEEP_DAYS`),
   never those of `supported` forecasts — they are the gallery.
+- **A `model_version` recorded before the fix of 22 Dec 2026 went live may be an
+  earlier model's.** Two causes. The hash was cached on `id(clf)`, and Python
+  gives a freed object's id to a later one: with two refits between two runs
+  (one skipped or rejected) 60 of 60 were filed under the model hashed last,
+  with four the same, with one or three none (measured on Windows). The cache
+  now compares the model itself, held weakly. The version was also read once
+  per run, so when a refit was promoted during one, the rest of that run was
+  filed under the model before; `_forecast_and_version` (`main.py`) now reads it
+  before and after each map, and draws the map again if the model changed under
+  it. Those rows cannot be corrected, because the triggers refuse updates, and
+  they must keep refusing them. No status or score reads the version; do not
+  group older rows by it.
 - **Read a single `supported` with care:** one climb lands in the top 20% by
   chance one time in five. The claim is the per-horizon summary, not examples.
 - **A window the hot DB has purged is read from the Parquet archive** (since
@@ -1138,6 +1150,14 @@ ledger does, by recording forecasts before their time and checking them after.
   parity test pins the two sources to the same outcome on the same beacons,
   but a vario within float32 rounding of a threshold could still be labelled
   differently. Rules are unchanged, so `RULES_VERSION` stays 1.
+- **The summary is computed one at a time and kept for 10 minutes**
+  (`VERIFICATION_CACHE_S`): the endpoint is public, and each run holds one of
+  the six worker threads. At the live size of 22 Dec 2026 (74,500 outcomes) it
+  took 225 s on a PC and now takes 8, most of that reading the stored JSON, so
+  a faster ranking would gain little more. The output did not change by a digit
+  and must not: the rankings only add whole and half numbers, so a faster form
+  has to match exactly (a test compares it with the old loops), and changing the
+  order of the `rng` draws would move every interval.
 
 **Sky and local clock** (`weather.condition`, `is_day`, `utc_offset_s`,
 `timezone` in `/predict`, and `/weather`): `weathercode` and `is_day` ride in

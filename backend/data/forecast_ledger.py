@@ -63,6 +63,8 @@ import json
 import logging
 import math
 import sqlite3
+import uuid
+import weakref
 import zlib
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -195,7 +197,11 @@ def _dec_elev(b: bytes, shape) -> np.ndarray:
     return np.frombuffer(zlib.decompress(b), dtype=np.int16).reshape(shape).astype(float)
 
 
-_version_cache: tuple[int, str] | None = None
+# The model hashed last, and its version.  The model itself, held weakly so that a
+# retired one can go, and never its id: Python gives a freed object's id to a
+# later one.  Until 22 Dec 2026 the id was compared, and a model promoted two
+# refits after the last hash was filed under that hash.
+_version_cache: tuple[weakref.ref, str] | None = None
 
 
 def model_version(model) -> str:
@@ -212,15 +218,15 @@ def model_version(model) -> str:
     clf = getattr(model, "model", None)
     if clf is None:
         return "physics"
-    if _version_cache and _version_cache[0] == id(clf):
+    if _version_cache and _version_cache[0]() is clf:
         return _version_cache[1]
     try:
         raw = bytes(clf.get_booster().save_raw("json"))
         tag = str(getattr(model, "SERVED_TRANSFORM", "")).encode()
         v = hashlib.sha1(raw + tag).hexdigest()[:12]
     except Exception:
-        v = f"obj{id(clf):x}"
-    _version_cache = (id(clf), v)
+        v = f"obj{uuid.uuid4().hex[:12]}"       # a name no other model will get
+    _version_cache = (weakref.ref(clf), v)
     return v
 
 
@@ -588,24 +594,17 @@ def score_due(ledger_path, beacon_db_path, soaring_types, label_for,
 
 # --- Summarise ----------------------------------------------------------------
 def _concordance(pos: np.ndarray, neg: np.ndarray) -> tuple[float, int]:
-    """Pairs where a positive outranks a negative (ties half), and pair count."""
-    if pos.size == 0 or neg.size == 0:
-        return 0.0, 0
-    allv = np.concatenate([pos, neg])
-    order = allv.argsort(kind="mergesort")
-    ranks = np.empty_like(order, dtype=float)
-    sv = allv[order]
-    # average ranks for ties
-    i = 0
-    while i < len(sv):
-        j = i
-        while j + 1 < len(sv) and sv[j + 1] == sv[i]:
-            j += 1
-        ranks[order[i:j + 1]] = (i + j) / 2.0 + 1
-        i = j + 1
-    r_pos = ranks[:pos.size].sum()
-    u = r_pos - pos.size * (pos.size + 1) / 2.0
-    return float(u), int(pos.size * neg.size)
+    """Pairs where a positive outranks a negative (ties half), and pair count.
+
+    Mann-Whitney U: for each positive, the negatives below it and half of those
+    level with it, which is what average ranks over ties come to.  Exact, since
+    it only adds whole and half numbers.  Until December 2026 the ranks were
+    averaged in a Python loop, which a month of forecasts ran 300 times over
+    every unit of a horizon: /verification/summary took minutes.
+    """
+    neg = np.sort(neg)
+    twice = neg.searchsorted(pos, "left") + neg.searchsorted(pos, "right")
+    return float(twice.sum() / 2.0), int(pos.size * neg.size)
 
 
 def _auc(labels: np.ndarray, scores: np.ndarray) -> float | None:
@@ -622,6 +621,46 @@ def _ci(stat_fn, n_items: int, boot: int, rng) -> tuple[float | None, float | No
         v = stat_fn(idx)
         if v is not None:
             vals.append(v)
+    if len(vals) < boot // 2:
+        return None, None
+    return float(np.percentile(vals, 2.5)), float(np.percentile(vals, 97.5))
+
+
+def _pooled_auc_ci(per_fc: list, boot: int, rng) -> tuple[float | None, float | None]:
+    """
+    Bootstrap interval of the pooled AUC, resampling whole forecasts.
+
+    The same resamples as _ci(lambda idx: _auc(stack of per_fc[idx]), ...) and
+    the same statistic, without re-stacking and re-sorting every unit each
+    time: a resample that draws forecast f k times is that forecast's units at
+    weight k, and a weighted Mann-Whitney over values sorted once is the AUC
+    of the stacked copy (ties half).  The draws come from the same rng calls,
+    so the interval is the one the stacking version gave.
+    """
+    n_fc = len(per_fc)
+    if n_fc < 2:
+        return None, None
+    from scipy.sparse import csr_matrix
+    lengths = np.array([len(a) for a in per_fc])
+    allu = np.vstack(per_fc)
+    labels = allu[:, 0]
+    fc_of = np.repeat(np.arange(n_fc), lengths)
+    uniq, inv = np.unique(allu[:, 1], return_inverse=True)
+    # Units per (forecast, distinct value), positives and negatives apart, so a
+    # resample's weighted counts per value are one sparse product with the
+    # number of times each forecast was drawn.
+    shape = (len(uniq), n_fc)
+    P = csr_matrix((labels, (inv, fc_of)), shape=shape)
+    N = csr_matrix((1.0 - labels, (inv, fc_of)), shape=shape)
+    vals = []
+    for _ in range(boot):
+        idx = rng.integers(0, n_fc, n_fc)
+        w = np.bincount(idx, minlength=n_fc).astype(float)
+        pw, nw = P @ w, N @ w
+        n = pw.sum() * nw.sum()
+        if n:
+            below = np.cumsum(nw) - nw
+            vals.append(float(((pw * below).sum() + 0.5 * (pw * nw).sum()) / n))
     if len(vals) < boot // 2:
         return None, None
     return float(np.percentile(vals, 2.5)), float(np.percentile(vals, 97.5))
@@ -707,15 +746,16 @@ def _horizon_row(con: sqlite3.Connection, since: str, h: int, boot: int, rng) ->
            "units_neg": int(tallies[:, 1].sum()),
            "forecasts_with_units": len(judged)}
 
-    # within-forecast concordance per ranker
-    for name, col in _RANKERS.items():
-        per = []
-        for u in judged:
-            c, n = _concordance(u[u[:, 0] == 1, col], u[u[:, 0] == 0, col])
-            if n:
-                per.append((c, n))
-        if per:
-            arr = np.array(per)
+    # within-forecast concordance per ranker, from forecasts with climb and sink
+    per = {name: [] for name in _RANKERS}
+    for u in judged:
+        pos, neg = u[u[:, 0] == 1], u[u[:, 0] == 0]
+        if len(pos) and len(neg):
+            for name, col in _RANKERS.items():
+                per[name].append(_concordance(pos[:, col], neg[:, col]))
+    for name in _RANKERS:
+        if per[name]:
+            arr = np.array(per[name])
             point = arr[:, 0].sum() / arr[:, 1].sum()
             lo, hi = _ci(lambda idx: arr[idx, 0].sum() / arr[idx, 1].sum(),
                          len(arr), boot, rng)
@@ -741,13 +781,11 @@ def _horizon_row(con: sqlite3.Connection, since: str, h: int, boot: int, rng) ->
     # pooled across forecasts (where + whether), Brier, base rate
     if judged:
         allu = np.vstack([u[:, :2] for u in judged])
+        per_fc = np.split(allu, np.cumsum([len(u) for u in judged[:-1]]))
+        judged.clear()                      # its other columns are done with
         labels, probs = allu[:, 0].astype(int), allu[:, 1]
         auc = _auc(labels, probs)
-
-        def pooled(idx):
-            sel = np.vstack([judged[k][:, :2] for k in idx])
-            return _auc(sel[:, 0].astype(int), sel[:, 1])
-        lo, hi = _ci(pooled, len(judged), min(boot, 300), rng)
+        lo, hi = _pooled_auc_ci(per_fc, min(boot, 300), rng)
         row["pooled_served"] = None if auc is None else {
             "value": round(auc, 3),
             "lo": None if lo is None else round(lo, 3),
