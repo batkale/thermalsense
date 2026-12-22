@@ -228,9 +228,14 @@ def _patch_predict_deps(monkeypatch, solar_ghi, peak=0.54):
         return []
 
     class _Model:
-        def predict(self, features):
+        is_loaded = False
+
+        def predict(self, features, site=None):
             n = features.shape[0]
             return np.full(n, peak), np.full(n, 0.1)
+
+        def calibrate(self, probs, std=None):
+            return np.asarray(probs, float), std
 
     monkeypatch.setattr(main, "fetch_meteo_features", meteo)
     monkeypatch.setattr(main, "fetch_elevation_grid", elev)

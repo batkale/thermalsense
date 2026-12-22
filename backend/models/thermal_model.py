@@ -13,9 +13,11 @@ from config import (MODEL_PATH, BUFFER_PATH, GRID_RADIUS, LAT_MIN, LAT_MAX, LON_
                     SEED_METEO_BUDGET, SEED_TIME_BUDGET_S, HIRES_BACKFILL_BUDGET_S,
                     PRIORITY_BBOX, PRIORITY_SEED_LIMIT)
 from evaluation.holdout import split as bench_split
+from data import calibration
 from evaluation.metrics import grouped_auc, paired_delta_ci
 from models.xgb_thread import in_own_thread
 from pipeline.feature_engineering import FEATURE_COUNT, COL_HIRES, HIRES_COUNT, LEGACY_WIDTHS
+from pipeline.hires_terrain import COLUMNS as HIRES_COLUMNS
 
 
 def _model_view(clf, X: np.ndarray) -> np.ndarray:
@@ -30,6 +32,42 @@ def _model_view(clf, X: np.ndarray) -> np.ndarray:
     """
     width = getattr(clf, "n_features_in_", None)
     return X if width is None or width == X.shape[1] else X[:, :width]
+
+
+def odds_line(p, a, b: float = 1.0, std=None):
+    """
+    sigmoid(a + b * logit(p)), with a spread carried through to first order.
+
+    Both steps between the model's chance and the map are this one function:
+    evidence about a place is added to the log-odds (a per cell, b = 1), and the
+    finished map is corrected with one (a, b) for all of it.  With b > 0 it
+    keeps every ranking it is given.  p is held to 0.1-99.9%, so a certain 0 or
+    1 can still be moved.  Returns (p, std); std is None when none was given.
+    """
+    p = np.clip(np.asarray(p, dtype=float), 0.001, 0.999)
+    out = 1.0 / (1.0 + np.exp(-(a + b * np.log(p / (1.0 - p)))))
+    if std is None:
+        return out, None
+    return out, np.asarray(std, dtype=float) * b * out * (1.0 - out) / (p * (1.0 - p))
+
+
+# How much a cell's height above its surroundings counts, in log-odds: +0.23 at
+# 80 m above the mean of the ring 2.5 km out, -0.23 at 80 m below, by the square
+# root, so the first metres count most.  It replaced a hand-written formula
+# (south-facing x steep x high) that multiplied the model's chance: alone that
+# ranked cells barely better than chance (0.518), and it pulled the model's own
+# ranking down (0.546 to 0.536).  Fitted on 52 archived days to 5 Nov 2026 with
+# the model's own score held fixed, and judged on later live forecasts.
+HILL_WEIGHT, HILL_SCALE_M = 0.23, 80.0
+_COL_HILL = COL_HIRES + HIRES_COLUMNS.index("tpi_2500")
+
+
+def hill_term(X: np.ndarray) -> np.ndarray:
+    """Log-odds per row from hill position; 0 where the terrain is unknown."""
+    if X.shape[1] <= _COL_HILL:
+        return np.zeros(len(X))
+    t = X[:, _COL_HILL].astype(float)
+    return np.nan_to_num(HILL_WEIGHT * np.sign(t) * np.sqrt(np.abs(t) / HILL_SCALE_M))
 
 
 def _set_aside(path: Path, suffix: str) -> Path | None:
@@ -443,8 +481,16 @@ _MC_NOISE: list[tuple[int, str, float]] = [
 ]
 
 class ThermalModel:
+    # Names everything between the booster's chance and calibrate(): what is
+    # added to it, and how.  Change any of that and change this, because the
+    # percentages are fitted on forecasts made under one name only
+    # (data/calibration.py), and forecast_ledger mixes it into model_version.
+    SERVED_TRANSFORM = "hill-history-1"
+
     def __init__(self):
         self.model = None
+        # (a, b) of the last step to a percentage; see calibrate().
+        self.correction = calibration.DEFAULT
         self._buffer_X: list[np.ndarray] = []
         self._buffer_y: list[int] = []
         # Has the buffer changed since retrain() last fitted it?  The fit is
@@ -558,16 +604,17 @@ class ThermalModel:
 
     def _score_served(self, clf, X: np.ndarray) -> np.ndarray:
         """
-        Score X exactly as production would.
+        Score X as production would, past flights left out.
 
-        predict() multiplies model output by _terrain_multiplier, so that
-        product — not the bare classifier — is what has to be evaluated.  The
-        old gate scored the classifier alone and therefore never measured the
-        artefact being served.  MC noise is skipped deliberately: it perturbs
+        predict() adds hill position to the model's log-odds, so that sum — not
+        the bare classifier — is what has to be evaluated.  Site history is the
+        one part left out: benchmark rows are themselves past flights, so it
+        would be told their labels.  MC noise is skipped because it perturbs
         meteo columns, which are constant within a group, so it cannot change
-        within-group ranking and would only add variance.
+        within-group ranking and would only add variance; calibrate() because
+        it is monotone, so it cannot change any ranking this score is made of.
         """
-        return clf.predict_proba(_model_view(clf, X))[:, 1] * self._terrain_multiplier(X)
+        return odds_line(clf.predict_proba(_model_view(clf, X))[:, 1], hill_term(X))[0]
 
     def hires_status(self) -> dict:
         """Progress of the full-resolution terrain fill-in, for /training/status."""
@@ -1695,18 +1742,20 @@ class ThermalModel:
         log.info(f"[seed] complete: {result}")
         return result
 
-    def predict(self, features: np.ndarray) -> tuple[list[float], list[float]]:
-        # Terrain columns (0-4) are never perturbed by the MC noise below, so the
-        # multiplier is constant across runs — compute it once.  It is applied to
-        # the trained model's output because the model is fitted on grid-centre
-        # samples only and so carries no spatial signal of its own; without this
-        # the heatmap is uniform across every cell.  _physics_fallback already
-        # applies it internally, so it is not re-applied there.
-        terrain = self._terrain_multiplier(features)
+    def predict(self, features: np.ndarray,
+                site: np.ndarray | None = None) -> tuple[list[float], list[float]]:
+        """
+        (mean, spread) per cell: the model's chance, moved by what is known
+        about the place itself.
+
+        The model carries the weather and the ground.  Hill position and `site`
+        (log-odds per cell from data.site_history.grid_term, None when unknown)
+        are added to its log-odds: a cell people have climbed from before gains
+        the same evidence on a strong day as on a weak one.
+        """
         scorer = (
-            (lambda f: self.model.predict_proba(_model_view(self.model, f))[:, 1] * terrain)
-            if self.model
-            else (lambda f: np.array(self._physics_fallback(f)))
+            (lambda f: self.model.predict_proba(_model_view(self.model, f))[:, 1])
+            if self.model else self._physics_fallback
         )
         rng  = np.random.default_rng()
         runs = np.empty((_MC_SAMPLES, features.shape[0]))
@@ -1724,38 +1773,38 @@ class ThermalModel:
                 else:
                     np.add(features[:, col], noise, out=f[:, col])
             runs[i] = scorer(f)
-        mean = np.clip(runs.mean(axis=0), 0, 1)
-        std  = runs.std(axis=0)
+        place = hill_term(features)
+        if site is not None:
+            place = place + site
+        mean, std = odds_line(runs.mean(axis=0), place, std=runs.std(axis=0))
         return mean.tolist(), std.tolist()
 
-    def _terrain_multiplier(self, features: np.ndarray) -> np.ndarray:
+    def calibrate(self, probs, std=None):
         """
-        Per-cell multiplier derived from terrain so model output varies
-        spatially even when weather inputs are uniform across the grid.
-        Applied by both predict() and _physics_fallback().
+        The percentages people read: the finished map, put on the scale of what
+        past forecasts turned out to be.
 
-        Feature columns (see feature_engineering.py):
-          2 = elevation (m)   3 = slope (deg)   4 = aspect (deg, 0=N clockwise)
+        The fit weights climbs up to half its rows, so its own chances read as
+        though every other aircraft climbs; about one in five does.  Two
+        numbers, fitted nightly to scored forecasts (data/calibration.py), take
+        that out along with the model's overconfidence.  compute_prediction
+        calls this last and the map is monotone, so no ranking changes
+        anywhere: only the numbers do.
+
+        The physics fallback (no model) is returned as it is: the correction is
+        this model's, not the fallback's.  Returns (probs, std) as arrays; std
+        is None when none was given.
         """
-        elev   = features[:, 2]
-        slope  = features[:, 3]
-        aspect = features[:, 4]
+        if self.model is None:
+            return (np.asarray(probs, dtype=float),
+                    None if std is None else np.asarray(std, dtype=float))
+        return odds_line(probs, *self.correction, std)
 
-        # South-facing slopes (aspect ≈ 180°) heat faster → stronger thermals
-        south = 0.75 + 0.25 * np.cos(np.radians(aspect - 180))   # 0.5–1.0
-
-        # Steeper slope → more orographic mixing, capped at 1.4×
-        steep = np.clip(1.0 + slope / 45.0, 1.0, 1.4)
-
-        # Moderate elevation boost (ridge tops trigger thermals earlier)
-        elev_boost = np.clip(1.0 + elev / 800.0, 1.0, 1.25)
-
-        return south * steep * elev_boost
-
-    def _physics_fallback(self, features: np.ndarray) -> list[float]:
+    def _physics_fallback(self, features: np.ndarray) -> np.ndarray:
         """
-        Terrain-aware physics fallback used before the model is trained.
-        Feature columns: 2=elev 3=slope 4=aspect 9=cape 10=cin 11=solar_ghi
+        A chance from the weather alone, used before a model is trained.
+        Feature columns: 9=cape 10=cin 11=solar_ghi.  It is one value for the
+        whole grid; predict() adds what is known about the place on top.
         """
         cape  = features[:, 9]
         cin   = np.abs(features[:, 10])
@@ -1765,5 +1814,4 @@ class ThermalModel:
         solar_boost = np.clip(solar / 600, 0, 1)
         cin_penalty = np.clip(1 - cin / 200, 0, 1)
 
-        base = cape_score * (0.4 + 0.6 * solar_boost) * cin_penalty
-        return np.clip(base * self._terrain_multiplier(features), 0, 1).tolist()
+        return cape_score * (0.4 + 0.6 * solar_boost) * cin_penalty

@@ -26,7 +26,7 @@ All backend commands run from `backend/`. A Windows venv exists at
 `backend/.venv` with every dependency installed — prefer it.
 
 ```bash
-# Tests — ~500 tests, ~15 s (needs pyarrow, or the archive tests skip)
+# Tests — ~650 tests, ~40 s (needs pyarrow, or the archive tests skip)
 cd backend && ./.venv/Scripts/python.exe -m pytest tests/ -q
 
 # Single test file
@@ -60,9 +60,9 @@ current hour. Until 26 Nov 2026 one dropped the first three hours of a UTC day
 and then looked for the current hour, so it failed every night from 00:00 to
 03:00 UTC.
 
-`tests/conftest.py` points the model, buffer, beacon DB, archive, terrain and
-land-cover cache paths at each test's `tmp_path` (autouse). Keep it that way: before it, a
-run replaced the real `training_buffer.npz` with 3 stub rows — the buffer
+`tests/conftest.py` points the model, buffer, beacon DB, archive, site history,
+percentages, terrain and land-cover cache paths at each test's `tmp_path`
+(autouse). Keep it that way: before it, a run replaced the real `training_buffer.npz` with 3 stub rows — the buffer
 committed from 17 Sep to 30 Sep 2026 was that file — and wrote into a local
 `ogn_history.db`. The terrain cache was the same story until 16 Nov 2026: the
 local `cache/terrain-copernicus/points.json` held 200 entries, all
@@ -77,7 +77,7 @@ local `cache/terrain-copernicus/points.json` held 200 entries, all
 | [backend/pipeline/feature_engineering.py](backend/pipeline/feature_engineering.py) | `build_feature_matrix` and `FEATURE_COUNT` (30 columns: the original 22, then 8 full-resolution terrain columns at 22–29) |
 | [backend/pipeline/hires_terrain.py](backend/pipeline/hires_terrain.py) | The 8 full-resolution terrain columns (slope, northness, eastness, ruggedness, TPI at 150/400/1000/2500 m), vectorised. `evaluation/hires_terrain.py` stays the scalar reference they were measured with; a test pins the two together |
 | [backend/pipeline/solar.py](backend/pipeline/solar.py) | Sun position, per-cell cos(incidence). Candidate feature, evaluation-only so far |
-| [backend/models/thermal_model.py](backend/models/thermal_model.py) | `ThermalModel`: load/save, MC-dropout predict, online retrain + quality gate, physics fallback |
+| [backend/models/thermal_model.py](backend/models/thermal_model.py) | `ThermalModel`: load/save, MC-dropout predict, online retrain + quality gate, physics fallback. `predict` adds hill position and past flights to the model's log-odds |
 | [backend/models/xgb_thread.py](backend/models/xgb_thread.py) | `in_own_thread`: every call that asks a booster for a result goes through it. XGBoost keeps its last result per (thread, model) until the thread exits, so the thread must end with the call. A test fails on any that does not |
 | [backend/data/ogn_client.py](backend/data/ogn_client.py) | APRS TCP client, beacon parser, plausibility gate (`_admit`), SQLite history, retention purge |
 | [backend/data/meteo_client.py](backend/data/meteo_client.py) | Open-Meteo forecast + historical NWP (no API key). Archived hours are cached to disk forever, keyed on the same (0.5°, hour) bucket `/seed` groups on — 10k calls/day against ~1M buckets a year means an uncached rebuild is months, not an afternoon, and Open-Meteo revises its archive so an uncached rebuild would not even reproduce the same buffer. Memory holds an index of that file and the 5,000 hours last used, not all of it |
@@ -86,6 +86,8 @@ local `cache/terrain-copernicus/points.json` held 200 entries, all
 | [backend/data/cog.py](backend/data/cog.py) | Minimal COG parsing shared by land cover and elevation: little-endian tiled DEFLATE, integer and float samples, horizontal and floating-point predictors |
 | [backend/data/landcover_client.py](backend/data/landcover_client.py) | ESA WorldCover 10 m via COG range reads. Off by default (`ENABLE_LANDCOVER`) |
 | [backend/data/circling_prior.py](backend/data/circling_prior.py) | Lagged per-cell climb rate from own beacon history. `update_index()` accumulates hourly and is wired into the scheduler; the *feature* is still evaluation-only |
+| [backend/data/site_history.py](backend/data/site_history.py) | Past climbs and sinks per ~200 m square, counted once per archived day, and the log-odds the map adds for them. `backend/site_history_seed.npz` is what a new volume starts from |
+| [backend/data/calibration.py](backend/data/calibration.py) | The two numbers that turn the map's score into a percentage, refitted nightly to the ledger |
 | [backend/data/archive.py](backend/data/archive.py) | Cold beacon archive: completed days as date-partitioned Parquet, kept forever. `purge_old_beacons` will not delete a day this has not written |
 | [backend/evaluation/](backend/evaluation/) | Frozen group-disjoint split, grouped AUC, bootstrap CIs, offline A/B harness. `--by-hour` scores within (day, cell, hour) — the unit one heatmap ranks over — while still cutting folds on the coarse key |
 | [backend/scripts/seed_historical.py](backend/scripts/seed_historical.py) | **Legacy, refuses to run without `--legacy`.** Not what `POST /seed` calls — that is `ThermalModel.seed_from_history`. Its rows have `alt_agl = 0`, v1 labels and a smaller meteo set, so the app sets them aside |
@@ -687,8 +689,11 @@ Breaking any of these has taken the app down or silently corrupted results befor
   nightly seed has added yesterday, every row of yesterday (both sides of the
   split: no copy saw any of them), masked by `_fit_rows` as a fit is, is
   scored by that copy and by the copies from `SCORE_COMPARE_DAYS` (7, 28)
-  earlier, served (`_score_served`) and grouped by `decision_ids`, with paired
-  deltas; terrain alone beside them; and that day's ledger per horizon. **Read
+  earlier, as the gate scores them (`_score_served`: the model plus hill
+  position) and grouped by `decision_ids`, with paired deltas; hill position
+  alone (`hill_term`) beside them; and that day's ledger per horizon. Past
+  flights are left out of both, as the gate leaves them out: by 03:00 the
+  scored day is already counted into the site history. **Read
   the delta, not a day's own score** — days differ in difficulty. Rows carry
   day-of-year, not year, so a copy whose buffer already held the same
   day-of-year (a buffer older than a year) records `seen_in_training` instead
@@ -697,24 +702,107 @@ Breaking any of these has taken the app down or silently corrupted results befor
   are ~330 KB, kept `SCORE_SNAPSHOT_KEEP_DAYS` (35). Both jobs run through
   `in_own_thread` (saving a copy and reading its stored score are booster
   calls too), and `test_no_xgboost_call_runs_on_a_thread_that_stays` runs
-  them. The terrain baseline is `_terrain_multiplier`; remove that and the
-  same test fails until the job is given the place-alone ranker instead.
-  `horizon_summary` takes a past `now` as an inclusive upper bound for this;
-  without one it counts as before.
+  them, and fails if the job stops writing a record (it only logs its own
+  errors; that is how the removal of `_terrain_multiplier` showed up here).
+  The record's `terrain` key, and the panel's column, are the hill-position
+  baseline. `horizon_summary` takes `until`, an inclusive upper bound, for
+  the day's ledger figures; without it nothing changes, and `now` still only
+  sets where the window starts.
 - **XGBoost thread trap:** `fit_and_gate` promotes the challenger object
   directly, and a booster keeps the `nthread` it was *fitted* under.
   `_for_serving()` retunes at the promotion and save points. `save_model` does
   not persist `n_jobs`, so the reload path was never affected; a test pins this.
 - **Uncertainty:** `predict()` runs `_MC_SAMPLES = 50` passes with per-column
   noise on the meteo features only (terrain columns are never perturbed) and
-  returns mean plus std. This is the CPU bottleneck: ~2M rows per request,
+  returns mean plus std, uncalibrated; `compute_prediction` carries both
+  through `calibrate()` (the std to first order). This is the CPU bottleneck: ~2M rows per request,
   0.48–0.53 s warm on the VM, ~2.4 s cold (terrain/meteo cache miss, not the
   model).
-- **Physics fallback** runs when no model is loaded and yields realistic
-  0.32–0.88 probabilities. A *blank* map therefore means an HTTP 500 or
-  `no_insolation`, not the fallback. Note the fallback ranks cells no better
-  than chance within a group (0.515 [0.478, 0.565]) — it produces plausible
-  absolute numbers, not a usable heatmap.
+- **Two facts about the place are added to the model's log-odds, since 22 Dec
+  2026** (`ThermalModel.predict`, `SERVED_TRANSFORM = "hill-history-1"`). The
+  hand-written formula that multiplied its output before (south-facing × steep
+  × high, `terrain_multiplier` in the tables above) is gone. `evaluate.py`
+  keeps it as a baseline, "old terrain formula".
+  - **Hill position** (`hill_term`): 0.23 · sign(t) · √(|t| / 80 m), where t is
+    `tpi_2500`.
+  - **Past flights** (`data/site_history.py`): one vote per aircraft, ~200 m
+    square and day, a climb or only sinks, smoothed at 200 m and 1 km. Exactly
+    zero where nobody has flown, İnönü included. `_site_history_job` counts
+    each archived day once, in the hourly chain after `_archive_job` and at
+    start; a new volume starts from `site_history_seed.npz` (52 days, 17 Aug –
+    5 Nov). `circling_prior` is something else, a climb *rate*, and still
+    evaluation-only.
+  - **Votes count only from 300 m above the lowest point flown there that
+    day.** 44% of "sinking" beacons from 200 m up belong to an aircraft that
+    lands within 15 minutes. Without the floor, most of what history added was
+    where the airfields are.
+  - **Measured on live forecasts** of 17 Nov – 22 Dec (every 8th one: 4,397
+    maps, 320,526 scored units), replayed through the production functions. The
+    weights were fitted on the archive to 5 Nov:
+
+    | | within a map | pooled: is there lift |
+    |---|---|---|
+    | served until then | 0.536 | 0.696 |
+    | the formula dropped | 0.546 | 0.719 |
+    | + hill position | 0.549 | 0.719 |
+    | + past flights (now served) | **0.554** | **0.722** |
+    | hill and past flights, no model | 0.552 | 0.609 |
+
+    Against what was served, within a map: **+0.018 [+0.009, +0.026]**. Over
+    half of it is the formula's removal, +0.010 [+0.003, +0.017]; history adds
+    +0.005 [+0.001, +0.009]. Unproven: 3 h and 6 h, and Türkiye, which has too
+    few aircraft to score.
+  - **Repairing the formula is not enough.** It rewarded south-facing slopes
+    in the southern hemisphere too. With that mirrored (PR #39) it scores
+    0.543 and 0.696, and this beats it by +0.011 [+0.003, +0.019] within a
+    map: south +0.011 [+0.001, +0.020], north +0.012 [+0.001, +0.022], and
+    +0.015 [+0.003, +0.030] on 21–30 Nov, that PR's confirmation days. Earlier
+    looks kept the formula on five days of forecasts (21 Nov) and on the
+    6 Nov buffer (6 Dec).
+  - **Read the last row. Within a map the model adds +0.002 [−0.003, +0.007]
+    to the place alone.** Its skill is in whether there is lift, not where. A
+    new feature that claims to help "where" has to beat that row.
+  - **Counting must stream.** The first version decoded a day at a time and
+    peaked at 1.8 GB over the 52 days, more than the node has free. Read in
+    slices it gives the same counts at ~180 MB. Change the counting rule and
+    bump `RULE`, then rebuild the seed (`python -m data.site_history`).
+- **The percentages are fitted to past forecasts, since 22 Dec 2026**
+  (`ThermalModel.calibrate`, `data/calibration.py`):
+  `shown = sigmoid(a + b · logit(score))`, last in `compute_prediction`, after
+  live fusion. It is monotone, so it changes no ranking anywhere, and the gate
+  and the harness leave it out.
+  - **Why they were wrong:** `scale_pos_weight` weights climbs up to half the
+    fit, so the numbers read as if every other aircraft climbed. On 5–22 Dec
+    served maps said 0.375 on average and 0.183 climbed.
+  - **Built in: a = −1.27, b = 0.67.** Fitted on 17 Nov – 3 Dec alone (−1.32,
+    0.72) and judged on 5–22 Dec: Brier **0.1375**, against 0.1970 as served
+    and 0.1495 for one number everywhere. Up to 2 h ahead it also beats each
+    horizon's own average. At 3 h and 6 h it only ties with it and still reads
+    high (0.14 said, 0.11 seen; 0.10 against 0.07).
+  - `_calibration_job` refits at 03:40 UTC on the last 21 days. That is
+    insurance, not a gain: windows of 5 to 60 days and no refit at all scored
+    alike. A fit on too little, or far from the built-in numbers, is refused.
+    `/training/status` → `percentages` shows what was said and seen.
+  - **Change anything between the booster and `calibrate()`, live fusion
+    included, and change `SERVED_TRANSFORM`.** The ledger stores it with a and
+    b, the refit reads one name only, and otherwise two different maps would
+    be fitted as one. It is also part of the ledger's `model_version`.
+  - **Keep `scale_pos_weight`.** The balanced fit is why one fixed line holds:
+    the weight went from 3.1 to 1.9 over the five weeks and a and b hardly
+    moved. A correction written on 27 Nov and never deployed divided the odds
+    by that weight, and scored 0.158 on the same days.
+  - **Display:** the colours break at 17 and 30% with full red at 45%
+    (`thermalColor.js`; they were 35, 65 and 100%). That puts the same colours
+    on the same share of the scored cells, so a map looks much as it did. The
+    3D columns and the peak readout follow.
+  - **A rollback is free:** an older image ignores the new files and the three
+    new ledger columns.
+- **Physics fallback** runs when no model is loaded: one weather value for the
+  whole grid (CAPE × sun × CIN; its median over the 6 Nov buffer's weathers is
+  0.01, its 95th percentile 0.25), plus hill position and past flights. A
+  *blank* map therefore means an HTTP 500 or `no_insolation`, not the fallback.
+  It ranks cells by the place alone, and its percentages are not corrected:
+  the correction is the model's.
 - **Night guard:** `/predict` zeroes the grid and sets `no_insolation: true`
   when `solar_ghi < _MIN_SOLAR_GHI`. Training drops those rows, so the model has
   never seen the regime and was extrapolating — measured on the live site at
@@ -1042,7 +1130,7 @@ ledger does, by recording forecasts before their time and checking them after.
   (`LEDGER_FIXED_SITES` + the `LEDGER_DYNAMIC_SITES` busiest 0.1° cells at issue
   time) and each horizon in `LEDGER_HORIZONS_MIN`, run `compute_prediction` —
   the same function `/predict` uses — and store the served map, the model-only
-  map, terrain alone and elevation, pooled 4×4 (~200 m, ~2.6 KB per forecast),
+  map, the place alone and elevation, pooled 4×4 (~200 m, ~2.6 KB per forecast),
   plus model hash, meteo, the fallback flag, fusion weight and the circling
   clusters at issue time (the persistence baseline). Night targets are skipped
   before the model runs. Skips entirely past `LEDGER_METEO_CEILING` calls.
@@ -1054,9 +1142,26 @@ ledger does, by recording forecasts before their time and checking them after.
   (no usable traffic — never counted as wrong), `excluded` (synthetic meteo,
   feed outage, or the window is no longer in the hot DB). Rules live in the
   module and are versioned by `RULES_VERSION`; change one, bump it.
+- **"Terrain" in the summary is the place alone:** hill position and past
+  flights, no model and no weather. Rows whose `transform` is NULL come from
+  before 22 Dec 2026, when it was the old formula, so a summary that spans the
+  change mixes the two. Served sits close to it within a map; that is the
+  finding under "Two facts about the place", not a fault.
 - **Integrity:** SQLite triggers refuse UPDATE and DELETE on `forecasts`.
   Outcomes are a separate table. Only grids are pruned (`LEDGER_GRID_KEEP_DAYS`),
   never those of `supported` forecasts — they are the gallery.
+- **A `model_version` recorded before the fix of 22 Dec 2026 went live may be an
+  earlier model's.** Two causes. The hash was cached on `id(clf)`, and Python
+  gives a freed object's id to a later one: with two refits between two runs
+  (one skipped or rejected) 60 of 60 were filed under the model hashed last,
+  with four the same, with one or three none (measured on Windows). The cache
+  now compares the model itself, held weakly. The version was also read once
+  per run, so when a refit was promoted during one, the rest of that run was
+  filed under the model before; `_forecast_and_version` (`main.py`) now reads it
+  before and after each map, and draws the map again if the model changed under
+  it. Those rows cannot be corrected, because the triggers refuse updates, and
+  they must keep refusing them. No status or score reads the version; do not
+  group older rows by it.
 - **Read a single `supported` with care:** one climb lands in the top 20% by
   chance one time in five. The claim is the per-horizon summary, not examples.
 - **A window the hot DB has purged is read from the Parquet archive** (since
@@ -1075,6 +1180,14 @@ ledger does, by recording forecasts before their time and checking them after.
   parity test pins the two sources to the same outcome on the same beacons,
   but a vario within float32 rounding of a threshold could still be labelled
   differently. Rules are unchanged, so `RULES_VERSION` stays 1.
+- **The summary is computed one at a time and kept for 10 minutes**
+  (`VERIFICATION_CACHE_S`): the endpoint is public, and each run holds one of
+  the six worker threads. At the live size of 22 Dec 2026 (74,500 outcomes) it
+  took 225 s on a PC and now takes 8, most of that reading the stored JSON, so
+  a faster ranking would gain little more. The output did not change by a digit
+  and must not: the rankings only add whole and half numbers, so a faster form
+  has to match exactly (a test compares it with the old loops), and changing the
+  order of the `rng` draws would move every interval.
 
 **Sky and local clock** (`weather.condition`, `is_day`, `utc_offset_s`,
 `timezone` in `/predict`, and `/weather`): `weathercode` and `is_day` ride in

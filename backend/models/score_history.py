@@ -20,8 +20,11 @@ So the question is asked forward, one finished day at a time:
 
 Groups are ``decision_ids`` — one hour, one 0.5° area — the unit one heatmap
 ranks over, and the unit the headline offline numbers in CLAUDE.md use.
-Scoring is ``ThermalModel._score_served``, exactly what the gate scores, on
-the rows ``_fit_rows`` lets a fit train on.
+Scoring is ``ThermalModel._score_served``, exactly what the gate scores (the
+model plus hill position), on the rows ``_fit_rows`` lets a fit train on.
+Past flights are left out of both the score and the baseline, as the gate
+leaves them out: by 03:00 the scored day is already counted into the site
+history, so including them would tell it its own labels.
 
 Every function here that touches a booster (``take_snapshot``, ``score_day``,
 ``run_daily``) is called through ``in_own_thread`` by main.py: XGBoost keeps
@@ -203,9 +206,10 @@ def score_day(rows: Sequence[np.ndarray], labels: Sequence[int], day: date,
     """
     Score `day` with the copy taken before it, and against older copies.
 
-    scorer(clf, X) and terrain(X) are ThermalModel._score_served and
-    ._terrain_multiplier.  Rows are masked by `_fit_rows`, as fit_and_gate
-    masks them, so the rows judged are the kind the model is trained on.
+    scorer(clf, X) is ThermalModel._score_served; terrain(X) is the baseline
+    beside it, hill position alone (thermal_model.hill_term).  Rows are masked
+    by `_fit_rows`, as fit_and_gate masks them, so the rows judged are the
+    kind the model is trained on.
     """
     key = doy_key(day)
     keys = _doy_keys(rows)
@@ -269,7 +273,7 @@ def score_day(rows: Sequence[np.ndarray], labels: Sequence[int], day: date,
 # ---------------------------------------------------------------------------
 
 def ledger_window_end(day: date) -> datetime:
-    """`now` for horizon_summary(days=1) covering exactly `day`.
+    """`now` and `until` for horizon_summary(days=1) covering exactly `day`.
 
     The summary's window is inclusive at both ends, so ending a microsecond
     before midnight keeps a target at exactly 00:00 in one day only.

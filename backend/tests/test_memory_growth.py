@@ -167,7 +167,8 @@ async def test_no_xgboost_call_runs_on_a_thread_that_stays(monkeypatch, booster_
     m._buffer_X, m._buffer_y = full
     at(datetime(2026, 5, 30, 3, 0, tzinfo=timezone.utc))
     await main._score_history_job()
-    # A record, or the job failed and logged it: _terrain_multiplier gone, say.
+    # A record, or the job failed and only logged it: a scorer or baseline
+    # renamed under it, as _terrain_multiplier was on 22 Dec 2026.
     assert [r["day"] for r in score_history.read_history(main.SCORE_HISTORY_PATH)] \
         == ["2026-05-29"]
 
