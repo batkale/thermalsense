@@ -12,12 +12,16 @@ import json
 import sqlite3
 import sys
 import time
+import weakref
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
+import xgboost as xgb
 
 import main
+import models.thermal_model as tm
 from config import GRID_RADIUS, GRID_RES
 from data import forecast_ledger as ledger
 from data import meteo_client as mc
@@ -310,6 +314,78 @@ async def test_issue_job_records_one_forecast_per_horizon(monkeypatch):
     con.close()
     assert [(r[0], r[1]) for r in rows] == [("Inonu", 15), ("Inonu", 120)]
     assert rows[0][2] > 0 and rows[1][2] == 0
+
+
+# --- the version a forecast is filed under --------------------------------------
+#
+# It cannot be corrected afterwards, and until 22 Dec 2026 it could be an earlier
+# model's: after two refits between runs.
+
+def _refit(seed):
+    """A small model like no other seed's, put into service the way a promotion does."""
+    X = np.random.default_rng(seed).random((40, 3))
+    clf = xgb.XGBClassifier(n_estimators=1, max_depth=2, n_jobs=1)
+    return tm._for_serving(clf.fit(X, np.arange(40) % 2))
+
+
+class _Fitted:
+    """Stands in for a fitted model: says p everywhere, and serialises as p."""
+    def __init__(self, p):
+        self.p, self.hashed = p, 0
+
+    def predict_proba(self, X):
+        return np.tile([1 - self.p, self.p], (len(X), 1))
+
+    def get_booster(self):
+        def save_raw(fmt):
+            self.hashed += 1
+            return str(self.p).encode()
+        return SimpleNamespace(save_raw=save_raw)
+
+
+def _serving(clf):
+    m = tm.ThermalModel()
+    m.model = clf
+    return m
+
+
+def _version_of(clf):
+    """What clf is filed under when nothing was hashed before it."""
+    ledger._version_cache = None
+    return ledger.model_version(_serving(clf))
+
+
+def test_a_model_is_never_filed_under_an_earlier_ones_version():
+    """
+    Replaced twice between two ledger runs, the serving model sits at the address
+    the last hashed one was freed from, and the version was remembered by address.
+    """
+    m, reused = _serving(_refit(0)), 0
+    for run in range(10):
+        ledger.model_version(m)
+        address = id(m.model)
+        for refit in (1, 2):
+            m.model = _refit(2 * run + refit)
+        reused += id(m.model) == address
+        assert ledger.model_version(m) == _version_of(m.model)
+    if not reused:
+        pytest.skip("no address was reused here, so this showed nothing")
+
+
+def test_a_version_is_hashed_once_and_does_not_keep_its_model_alive():
+    m = _serving(_Fitted(0.3))
+    assert ledger.model_version(m) == ledger.model_version(m)
+    assert m.model.hashed == 1
+    retired, m.model = weakref.ref(m.model), None
+    assert retired() is None
+
+
+def test_models_that_cannot_be_hashed_do_not_share_a_name():
+    m, names = SimpleNamespace(), []
+    for _ in range(5):
+        m.model = type("NoBooster", (), {})()
+        names.append(ledger.model_version(m))
+    assert len(set(names)) == 5
 
 
 # --- the summary: the same numbers for far less work ----------------------------

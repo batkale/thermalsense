@@ -63,6 +63,8 @@ import json
 import logging
 import math
 import sqlite3
+import uuid
+import weakref
 import zlib
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -179,7 +181,11 @@ def _dec_elev(b: bytes, shape) -> np.ndarray:
     return np.frombuffer(zlib.decompress(b), dtype=np.int16).reshape(shape).astype(float)
 
 
-_version_cache: tuple[int, str] | None = None
+# The model hashed last, and its version.  The model itself, held weakly so that a
+# retired one can go, and never its id: Python gives a freed object's id to a
+# later one.  Until 22 Dec 2026 the id was compared, and a model promoted two
+# refits after the last hash was filed under that hash.
+_version_cache: tuple[weakref.ref, str] | None = None
 
 
 def model_version(model) -> str:
@@ -192,14 +198,14 @@ def model_version(model) -> str:
     clf = getattr(model, "model", None)
     if clf is None:
         return "physics"
-    if _version_cache and _version_cache[0] == id(clf):
+    if _version_cache and _version_cache[0]() is clf:
         return _version_cache[1]
     try:
         raw = bytes(clf.get_booster().save_raw("json"))
         v = hashlib.sha1(raw).hexdigest()[:12]
     except Exception:
-        v = f"obj{id(clf):x}"
-    _version_cache = (id(clf), v)
+        v = f"obj{uuid.uuid4().hex[:12]}"       # a name no other model will get
+    _version_cache = (weakref.ref(clf), v)
     return v
 
 
