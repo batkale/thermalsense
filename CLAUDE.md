@@ -11,7 +11,7 @@ traffic. The model trains itself online from the Open Glider Network (OGN) APRS
 feed — every circling, climbing glider is a positive label.
 
 Live deployment: `https://thermalsense-tr.polandcentral.cloudapp.azure.com`
-(Azure VM, 2 vCPU / 3.9 GB RAM, app container capped at 3.5 GB — see
+(Azure VM, 2 vCPU / 3.9 GB RAM, app container capped at 2.5 GB — see
 [DEPLOY.md](DEPLOY.md); the limits below were first set for an 896 MB box).
 **Merging to `main` deploys it:** cron on the VM runs
 [deploy/auto-deploy.sh](deploy/auto-deploy.sh) every five minutes, with a
@@ -1132,9 +1132,10 @@ The deployment target is 2 vCPU / 896 MB, and most odd-looking choices come from
   thread at once, each spawning its own OpenMP pool.
 - `XGB_FIT_THREADS=1` (the background job yields cores), `XGB_PREDICT_THREADS`
   takes all of them.
-- `mem_limit: 3584m` on the app service. It was 700m from the 896 MB box
-  until 19 Nov 2026, then 1536m until 23 Nov; see the note at the end of this
-  section. At 3584m it is no longer a blast radius for the host — see there.
+- `mem_limit: 2560m` on the app service. It was 700m from the 896 MB box
+  until 19 Nov 2026, 1536m until 23 Nov and 3584m until 22 Dec; see the notes
+  at the end of this section. The host keeps ~1.3 GB, so a leak restarts the
+  container instead of starving sshd.
 - **Retention is now eviction, not deletion.** `_archive_job` writes every
   completed day to `ARCHIVE_DIR` as Parquet before `_purge_job` deletes it, and
   `purge_old_beacons` refuses to delete past the unbroken archived prefix — an
@@ -1212,7 +1213,7 @@ The deployment target is 2 vCPU / 896 MB, and most odd-looking choices come from
   job — would push sshd and the Azure agent into swap before the cgroup's
   OOM killer fires, which is the 18 Sep outage. Page cache alone cannot do
   that; the kernel reclaims it. If `memory_mb.cgroup.anon` climbs past
-  ~2 GB, go back to 2560m (host keeps ~1.3 GB) — it has, see the 22 Dec
+  ~2 GB, go back to 2560m (host keeps ~1.3 GB) — it did, see the 22 Dec
   entry below. Check it
   held with `/training/status` → `terrain.copernicus.blocks` (downloads
   today), `terrain.cached.dem` and `memory_mb` (process RSS, cgroup
@@ -1263,13 +1264,13 @@ The deployment target is 2 vCPU / 896 MB, and most odd-looking choices come from
   `meteo_api.cached`, `feed.in_memory`) is something still holding on.
   Expect 1.0–1.3 GB at rest, and up to ~1.9 GB in summer: 600-point trails for
   the 2,200 aircraft of a July afternoon are ~400 MB, kept while a map is open.
-- **`mem_limit` 2560m is due, by the rule above, and must arrive with a deploy.**
+- **`mem_limit` went back to 2560m with that fix, by the rule above** (the
+  owner's decision, 22 Dec 2026). **Change it only through a deploy:**
   `docker compose up -d` replaces the container, so the new process meets the
-  new cap at ~330 MB. `docker update` on the running one would leave ~185 MB
-  above the 2,375 it held, about what one refit takes (+120–160 MB). If something
-  still grows 40–60 MB a day, 2560m turns it into a restart every three weeks
-  or so; 3584m turns it into the 18 Sep outage. Do not go lower: summer needs
-  ~1.9 GB plus room for the DB cache.
+  new cap at ~330 MB, while `docker update` applies it to a running one that may
+  already be over. If something still grows 40–60 MB a day, 2560m turns it into
+  a restart every three weeks or so; 3584m would have turned it into the 18 Sep
+  outage. Do not go lower: summer needs ~1.9 GB plus room for the DB cache.
 
 **Upstream ceilings:** Copernicus DEM has no key and no quota (the terrain
 default); OpenTopoData 1000 calls/day and 1 req/s, now only the fallback — as
