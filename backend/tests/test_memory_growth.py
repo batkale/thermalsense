@@ -199,7 +199,9 @@ async def test_retired_models_give_their_memory_back():
 
 def test_the_allocator_settings_carry_the_names_glibc_reads():
     """A misspelt one is ignored without a word: two end in an underscore, one does not."""
-    dockerfile = Path(main.__file__).parents[1] / "Dockerfile"
+    # From this file, not from main.__file__: that one goes through "tests/.." when
+    # the whole suite runs, and the test then skipped itself without a word.
+    dockerfile = Path(__file__).resolve().parents[2] / "Dockerfile"
     if not dockerfile.exists():
         pytest.skip("no Dockerfile beside this copy of the backend")
     env = [l for l in dockerfile.read_text(encoding="utf-8").splitlines() if not l.startswith("#")]
