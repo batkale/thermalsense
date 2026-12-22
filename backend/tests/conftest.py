@@ -104,6 +104,7 @@ def _meteo_offline(tmp_path, monkeypatch):
     monkeypatch.setattr(mc, "_get_client", _offline)
     monkeypatch.setattr(mc, "_hist_path", lambda: tmp_path / "meteo_historical.jsonl")
     monkeypatch.setattr(mc, "_hist_cache", {})
+    monkeypatch.setattr(mc, "_hist_where", {})
     monkeypatch.setattr(mc, "_hist_pending", [])
     monkeypatch.setattr(mc, "_hist_loaded", False)
 

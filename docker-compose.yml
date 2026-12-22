@@ -38,19 +38,22 @@ services:
     # anon on terrain caches (DEM_RAW_CACHE_MB, TERRAIN_HIRES_CACHE), so the
     # budget is ~1.2 GB anon, and the rest of the cap is DB cache.
     #
-    # 3584m, not the 2560m first proposed, by the owner's decision on 23 Nov
-    # 2026: up to ~2.3 GB of the 5 GB DB stays cached instead of ~1.35 GB.
-    # What it gives up: this cap no longer protects the host. 3,905 - 3,584 -
-    # ~40 (Caddy) leaves ~280 MB, less than the host's own ~750 MB (sshd,
-    # dockerd, the Azure agent), so an app that really filled the cap would
-    # push those into the 2 GB of swap first, before the cgroup's OOM killer
-    # fires — the 18 Sep 2026 outage. In normal running that does not happen:
-    # all but ~1.2 GB of the cap is page cache, which the kernel takes back
-    # under host pressure. It happens with anon growth: a leak (28 OOM kills
-    # 7-15 Nov were one) or a runaway job. Watch memory_mb.cgroup.anon in
-    # /training/status; if it climbs past ~2 GB, drop this back to 2560m.
-    mem_limit: 3584m
-    memswap_limit: 3584m
+    # 2560m since 22 Dec 2026, down from 3584m. The bigger cap kept ~2.3 GB of
+    # the 5 GB DB cached instead of ~1.35 GB, but it no longer protected the
+    # host: 3,905 - 3,584 - ~40 (Caddy) left ~280 MB for processes that need
+    # ~750 MB (sshd, dockerd, the Azure agent). The kernel takes page cache back
+    # under pressure; anon it cannot, so an app that filled that cap with anon
+    # would push the host into swap before the cgroup's OOM killer fired — the
+    # 18 Sep 2026 outage. On 22 Dec anon stood at 2.4 GB. At 2560m the host
+    # keeps ~1.3 GB, and the same growth restarts the container instead.
+    #
+    # Expected need: 1.0-1.3 GB anon at rest, up to ~1.9 GB on a summer
+    # afternoon with a map open, and the DB cache in the rest, so not lower than
+    # this. Watch memory_mb in /training/status. Change it through a deploy,
+    # which starts a new container: `docker update` would apply it to a running
+    # process that may already be over.
+    mem_limit: 2560m
+    memswap_limit: 2560m
     # Deliberately not published to the host: all traffic goes through Caddy,
     # so there is no plaintext path that bypasses TLS. --forwarded-allow-ips in
     # the Dockerfile depends on this staying `expose` and never becoming `ports`.

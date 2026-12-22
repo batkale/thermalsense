@@ -7,7 +7,7 @@ from typing import Annotated
 import secrets
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
-import asyncio, json, logging
+import asyncio, ctypes, json, logging
 import config
 import numpy as np
 from datetime import datetime, timezone, timedelta
@@ -19,6 +19,7 @@ from data.terrain_client  import fetch_elevation_grid, fetch_elevation_point, fe
 from pipeline.feature_engineering import build_feature_matrix
 from models.thermal_model import (ThermalModel, _MIN_SOLAR_GHI, _label_for, hill_term, odds_line,
                                   _POSITIVE_MIN_VARIO, _NEGATIVE_MAX_VARIO)
+from models.xgb_thread import in_own_thread
 from data import calibration, site_history
 from data import forecast_ledger as ledger
 from data.ogn_client      import SOARING_AC_TYPES
@@ -94,6 +95,33 @@ def _free_disk_gb() -> float:
     return shutil.disk_usage(DATA_DIR).free / 2**30
 
 
+class _Mallinfo2(ctypes.Structure):
+    _fields_ = [(k, ctypes.c_size_t) for k in (
+        "arena", "ordblks", "smblks", "hblks", "hblkhd",
+        "usmblks", "fsmblks", "uordblks", "fordblks", "keepcost")]
+
+
+def _heap_stats(libc=None) -> dict | None:
+    """
+    glibc's own account of the C heap, in MB; None where there is no glibc.
+
+    Tells the two ways anonymous memory grows apart, which rssanon cannot:
+    `in_use` rising means something is holding on to memory, `held_free` rising
+    means it was freed and the allocator kept it.  `mapped` is the blocks big
+    enough to have a mapping of their own (see MALLOC_MMAP_THRESHOLD_ in the
+    Dockerfile), which go straight back when freed.  Python's small objects are
+    in none of the three: they come from its own allocator.
+    """
+    try:
+        mallinfo2 = (libc or ctypes.CDLL(None)).mallinfo2     # all arenas; glibc >= 2.33
+    except (AttributeError, TypeError, OSError):
+        return None
+    mallinfo2.restype = _Mallinfo2
+    m = mallinfo2()
+    return {"in_use": round(m.uordblks / 2**20), "held_free": round(m.fordblks / 2**20),
+            "mapped": round(m.hblkhd / 2**20)}
+
+
 def _memory_stats(proc: str = "/proc/self/status", cg: Path = Path("/sys/fs/cgroup")) -> dict:
     """
     This process and its container against the cap, in MB, for /training/status.
@@ -112,6 +140,7 @@ def _memory_stats(proc: str = "/proc/self/status", cg: Path = Path("/sys/fs/cgro
             k, _, v = line.partition(":")
             if k in ("VmRSS", "VmHWM", "RssAnon"):
                 out[k.lower()] = round(int(v.split()[0]) / 1024)
+    out["heap"] = _heap_stats()
     if (cg / "memory.current").exists():
         cur = (cg / "memory.current").read_text().strip()
         cap = (cg / "memory.max").read_text().strip()
@@ -289,7 +318,9 @@ async def _ledger_issue_job() -> None:
         sites = ledger.choose_sites(gliders, LEDGER_FIXED_SITES, LEDGER_DYNAMIC_SITES,
                                     LEDGER_MIN_AIRCRAFT, is_thermal_evidence)
         clusters = _cluster_circling(gliders)
-        version = ledger.model_version(model)
+        # Serialises the whole booster, and XGBoost keeps that copy for as long
+        # as the calling thread lives — which, on the event loop, was for good.
+        version = await in_own_thread(ledger.model_version, model)
         written = night = failed = 0
         for name, lat, lon in sites:
             for h_min in LEDGER_HORIZONS_MIN:
@@ -520,10 +551,11 @@ async def training_status():
             # nobody can see the work of is indistinguishable from one that
             # is dropping the whole feed.
             "implausible": ogn_client.gate_stats(),
+            "in_memory": ogn_client.in_memory(),
         },
         "model": {
             "loaded": model.is_loaded,
-            "benchmark_score": model._saved_bench_score(),
+            "benchmark_score": await in_own_thread(model._saved_bench_score),
             "last_fit": model.last_fit,
             "retrain_interval_s": UPDATE_INTERVAL,
             "full_resolution_terrain": model.hires_status(),
@@ -546,7 +578,7 @@ async def training_status():
         "terrain_api": terrain_client.api_usage(),
         # Open-Meteo's 10,000 forecast calls a day are what now bounds how many
         # grids a cycle may sample, so the counter belongs next to the terrain one.
-        "meteo_api": meteo_client.live_usage(),
+        "meteo_api": {**meteo_client.live_usage(), "cached": meteo_client.cache_status()},
         # Which source is carrying terrain and today's work on each.  With
         # Copernicus primary, the API figure above is only the fallback traffic.
         "terrain": terrain_client.source_usage(),
@@ -710,14 +742,15 @@ async def compute_prediction(lat: float, lon: float, alt: int | float | None,
     grid_rows, grid_cols = terrain.shape
     site = await asyncio.to_thread(_site_term, grid_lat - radius, grid_lon - radius,
                                    grid_rows, grid_cols)
-    # to_thread, not inline: predict() runs _MC_SAMPLES synchronous passes
+    # In a thread, not inline: predict() runs _MC_SAMPLES synchronous passes
     # over the whole grid (~2M rows), which pins the event loop for ~0.5 s on
     # the deployed VM.  The app is pinned to --workers 1, so that stalls the
     # /ws/live frames, /healthz and every other request behind it.  XGBoost
     # releases the GIL inside its OpenMP section, so a worker thread really
-    # does run alongside the loop rather than just deferring the block.
+    # does run alongside the loop rather than just deferring the block.  Not a
+    # pool thread, where XGBoost would keep a copy of this map (in_own_thread).
     async with _predict_sem:
-        model_heatmap, heatmap_std = await asyncio.to_thread(model.predict, features, site)
+        model_heatmap, heatmap_std = await in_own_thread(model.predict, features, site)
     live_gliders = await fetch_ogn_gliders()
     fusion_weight = live_fusion_weight(forecast_h)
     heatmap = _apply_ogn_fusion(model_heatmap, live_gliders, grid_lat, grid_lon,

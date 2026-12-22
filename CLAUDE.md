@@ -11,7 +11,7 @@ traffic. The model trains itself online from the Open Glider Network (OGN) APRS
 feed — every circling, climbing glider is a positive label.
 
 Live deployment: `https://thermalsense-tr.polandcentral.cloudapp.azure.com`
-(Azure VM, 2 vCPU / 3.9 GB RAM, app container capped at 3.5 GB — see
+(Azure VM, 2 vCPU / 3.9 GB RAM, app container capped at 2.5 GB — see
 [DEPLOY.md](DEPLOY.md); the limits below were first set for an 896 MB box).
 **Merging to `main` deploys it:** cron on the VM runs
 [deploy/auto-deploy.sh](deploy/auto-deploy.sh) every five minutes, with a
@@ -78,8 +78,9 @@ local `cache/terrain-copernicus/points.json` held 200 entries, all
 | [backend/pipeline/hires_terrain.py](backend/pipeline/hires_terrain.py) | The 8 full-resolution terrain columns (slope, northness, eastness, ruggedness, TPI at 150/400/1000/2500 m), vectorised. `evaluation/hires_terrain.py` stays the scalar reference they were measured with; a test pins the two together |
 | [backend/pipeline/solar.py](backend/pipeline/solar.py) | Sun position, per-cell cos(incidence). Candidate feature, evaluation-only so far |
 | [backend/models/thermal_model.py](backend/models/thermal_model.py) | `ThermalModel`: load/save, MC-dropout predict, online retrain + quality gate, physics fallback. `predict` adds hill position and past flights to the model's log-odds |
+| [backend/models/xgb_thread.py](backend/models/xgb_thread.py) | `in_own_thread`: every call that asks a booster for a result goes through it. XGBoost keeps its last result per (thread, model) until the thread exits, so the thread must end with the call. A test fails on any that does not |
 | [backend/data/ogn_client.py](backend/data/ogn_client.py) | APRS TCP client, beacon parser, plausibility gate (`_admit`), SQLite history, retention purge |
-| [backend/data/meteo_client.py](backend/data/meteo_client.py) | Open-Meteo forecast + historical NWP (no API key). Archived hours are cached to disk forever, keyed on the same (0.5°, hour) bucket `/seed` groups on — 10k calls/day against ~1M buckets a year means an uncached rebuild is months, not an afternoon, and Open-Meteo revises its archive so an uncached rebuild would not even reproduce the same buffer |
+| [backend/data/meteo_client.py](backend/data/meteo_client.py) | Open-Meteo forecast + historical NWP (no API key). Archived hours are cached to disk forever, keyed on the same (0.5°, hour) bucket `/seed` groups on — 10k calls/day against ~1M buckets a year means an uncached rebuild is months, not an afternoon, and Open-Meteo revises its archive so an uncached rebuild would not even reproduce the same buffer. Memory holds an index of that file and the 5,000 hours last used, not all of it |
 | [backend/data/terrain_client.py](backend/data/terrain_client.py) | Elevation lookups, grid snapping, disk cache. `TERRAIN_SOURCE=copernicus` (default) reads Copernicus first and sends only the points it cannot answer to OpenTopoData; each source has its own cache directory so the two are never stitched into one grid. Both in-memory caches are bounded LRUs, and points persist as an append-only journal (`points.bin`) — see "Resource budget" |
 | [backend/data/dem_client.py](backend/data/dem_client.py) | Copernicus GLO-30 COG reader: range requests on public S3, no key, no quota. Verified against GDAL on 65 points (Türkiye, Alps, >50°N, both hemispheres, integer-degree edges): max difference 0.0000 m. A missing tile is `None`, never 0 m |
 | [backend/data/cog.py](backend/data/cog.py) | Minimal COG parsing shared by land cover and elevation: little-endian tiled DEFLATE, integer and float samples, horizontal and floating-point predictors |
@@ -95,7 +96,8 @@ local `cache/terrain-copernicus/points.json` held 200 entries, all
 | [frontend/src/components/CompareLayer.jsx](frontend/src/components/CompareLayer.jsx) | Raw data / product comparison: the before/after divider, the raw-inputs canvas and the two caption cards |
 | [frontend/src/components/Thermal3D.jsx](frontend/src/components/Thermal3D.jsx), [frontend/src/services/thermal3d.js](frontend/src/services/thermal3d.js) | The 3D view of one scan (2B/3B switch, `?view=3d`): renderer, camera, picking and caption in the component; terrain, ground texture, thermal columns, ceiling, labels and aircraft as plain three.js builders in the service. Lazy-loaded, so three.js is its own chunk |
 | [frontend/src/i18n/strings.js](frontend/src/i18n/strings.js) | TR/EN dictionaries — must stay in key parity |
-| [frontend/about.html](frontend/about.html), [frontend/src/landing/](frontend/src/landing/) | Landing page at `/about`, written as a scrolling pre-seed pitch about low-altitude fixed-wing UAVs (civil / dual-use framing): a second page of the same Vite build, not a route in the app. Own stylesheet and own TR/EN dictionary (`landing/strings.js`); language and theme come from the app's two providers, so both are one choice across the two pages |
+| [frontend/about.html](frontend/about.html), [frontend/src/landing/](frontend/src/landing/) | Landing page at `/about`, written as a short scrolling pitch for ThermalSense as aviation software (paraglider and glider pilots first, low-altitude fixed-wing UAVs next; civil / dual-use), then a closed appendix of evidence: a second page of the same Vite build, not a route in the app. Own stylesheet and own TR/EN dictionary (`landing/strings.js`); language and theme come from the app's two providers, so both are one choice across the two pages |
+| [frontend/src/theme/brand.css](frontend/src/theme/brand.css), [docs/brand-guidelines.md](docs/brand-guidelines.md) | The one palette (`--ts-*` primitives) both pages map their tokens onto, and the brand guide that documents it. Change a colour in both |
 | [DEPLOY.md](DEPLOY.md) | Hosting rationale, sizing, TLS, operating runbook |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Data flow, feature pipeline, training loop, resource budget |
 
@@ -205,7 +207,7 @@ Breaking any of these has taken the app down or silently corrupted results befor
   `MAX_SAMPLE_GRIDS` (60) candidate grids and stops early on whichever of three
   bounds arrives first: that count, `SAMPLE_TIME_BUDGET_S` (150 s, against the
   cycle's own `UPDATE_INTERVAL - 30` deadline), or Open-Meteo's 10,000 forecast
-  calls for the day. The fit runs via `asyncio.to_thread`.
+  calls for the day. The fit runs off the event loop (`in_own_thread`).
 - **Why the old fixed 20 is gone:** it existed to spare OpenTopoData's
   1,000/day, which Copernicus removed, and it held collection to ~200 samples a
   day — weeks from the 30 mixed-label groups the gate needs. The 1.1 s pacing
@@ -974,19 +976,67 @@ before it, the catch-all served the map app for any path that was not an exact
 file name. The map app stays at `/`, so `?compare=1` and `?panel=training`
 links keep working; the landing page links to both.
 
-- **It is a pre-seed pitch**, fourteen sections that scroll as one page,
-  about **low-altitude fixed-wing UAVs** (below ~10,000 ft — the band thermals
-  form in). Rewritten 17 Nov 2026 after the TUSAŞ HANGAR BİGG mentor review,
-  whose wording rules sit at the top of `landing/strings.js` and bind every
-  edit: never a bare "İHA"/"UAV" (it reads as a quadcopter), no "long/high
-  endurance" class name (LALE is gone), "termal verisi" not "planör verisi",
-  civil/dual-use rather than "defence is our main target", flight *duration*
-  never range, no diverting from the mission for a thermal, no internet and
-  no extra hardware on the aircraft — maps are made before flight and handed
-  to the GCS. It carries three kinds of figure and must keep them apart:
-  published third-party results (soaring flight tests, the market reports),
-  each linked, with a bibliography as the last section; our own scores; and
-  labelled assumptions (the 1 / (1 − f) calculator, the SOM line).
+- **It is a short pitch for aviation software, then a closed appendix**
+  (rewritten 1 Dec 2026 after the second İsmet Bey meeting and Tolga's
+  review). **The hook comes first**, because a visitor should be convinced
+  with the least scrolling (the founder's call, same day): at 1280 × 800 the
+  cover alone holds the claim, the blind-search-against-a-map picture, the
+  live thermal count, both buttons and three figures, and on a phone the
+  picture sits right under the buttons. Then how it works (the problem folded
+  into its first line), product, use cases, market, competition, team,
+  milestones with TRL, business model canvas and the call. İsmet Bey's deck
+  order (team and milestones second) is for the slide deck, not this page;
+  check the first screen at both sizes after any change to the cover. The
+  rules from that review sit first in the header of
+  `landing/strings.js`: **we make software, not aircraft**, so the market is
+  sized as UAV software (TAM) and flight-planning software (SAM), never as the
+  fixed-wing platform market the old TAM used; paragliding and gliding lead,
+  because that is where thermals are used today and where a field trial can
+  happen before any UAV test; civil first, public safety as the dual-use
+  extension, and no pitch for longer military patrols; use cases as personas
+  under paraglider / glider / UAV, then civil vs public safety naming who uses
+  it; every organisation named is a target, never a partner, and the page
+  says there is no agreement yet; competitors one per column; revenue is a
+  hypothesis until customer interviews, so no revenue figure. The TUSAŞ
+  HANGAR BİGG rules of 17 Nov still bind under them: never a bare
+  "İHA"/"UAV" (it reads as a quadcopter), no "long/high endurance" class
+  name, "termal verisi" not "planör verisi", flight *duration* never range,
+  no diverting from the mission for a thermal, no internet and no extra
+  hardware on the aircraft — maps are made before flight and handed to the
+  GCS. It carries three kinds of figure and must keep them apart: published
+  third-party results (soaring flight tests, market reports, the Babadağ
+  flight count), each linked, with the bibliography in the appendix; our own
+  scores; and labelled assumptions (the 1 / (1 − f) calculator, the TRL
+  levels, the canvas).
+- **The appendix is closed `<details>` panels**: the horizon table, the
+  flight-time calculator, the chronology and the references — "show the
+  20%". `useOpenTargetDetails` opens a panel when a link or a loaded URL
+  points into it (`#horizon` from the chronology's ThermalSense row). Its
+  first version read `id && getElementById(id)`, which is `''` with no hash,
+  and `''?.closest` threw and blanked the whole page: test it with and
+  without a hash.
+- **Its colours are the map's, and so are the map app's** (1 Dec 2026, the
+  founder asked for stronger colour, less of a template look, and one palette
+  for both pages): cobalt `#1554f0` for a clear thermal day, navy, and the
+  heat ramp of `services/thermalColor.js`. The raw values live once, in
+  `src/theme/brand.css` (`--ts-*` primitives), imported by both entry points;
+  `index.css` and `landing.css` only map roles onto them, so neither writes a
+  brand hex. `docs/brand-guidelines.md` is the human-readable source (palette,
+  contrast, type, voice, tones, buttons): change a colour in both. The map
+  legend's gradient is the real ramp now; it used to be an approximation
+  (`20,180,255 → 80,255,80 → …`) that matched no cell on the map. The cover's ground,
+  `HeatBand`, is a strip of cells drawn with `thermalRGB` itself. Sections
+  take a tone class (`tone-sky`, `tone-night`, `tone-heat`, or none for the
+  page) that only redefines the tokens, so a new section picks a tone and
+  needs no colours of its own. No slide counters and no tracked capitals:
+  both read as a template, and Turkish uppercasing turns "Windy" into
+  "WİNDY".
+- **Team, contact and organisation names are data, chosen by the founders
+  on 1 Dec 2026**: `TEAM` and `CONTACT_EMAIL` in `Landing.jsx` (the 5–10
+  minute feedback call is a `mailto:`); the target organisations are lists
+  in `strings.js` (`pg*Items`). The competition matrix keeps product names in
+  their own casing: Turkish `text-transform: uppercase` turns "Windy" into
+  "WİNDY".
 - **The horizon table is the ledger, copied.** `HORIZONS` in `Landing.jsx`
   is `/verification/summary?days=30` from the live node on 17 Nov 2026. It
   shows what the ledger shows: whether/when-there-is-lift (pooled AUC) holds
@@ -994,21 +1044,27 @@ links keep working; the landing page links to both.
   15 min. The 6 h row reads "being measured" until 360 (added to
   `LEDGER_HORIZONS_MIN` that day) has results — never fill it with a guess.
 - **No figure on it claims how much ThermalSense extends endurance** — that
-  is unmeasured, and the page says so. The calculator is `1 / (1 − f)` on a
+  is unmeasured, and the page says so. The cover headline "Termallerle iki kat
+  uzun uçun" (1 Dec 2026, the founder asked for bolder, minimal copy) is a
+  claim about thermals: 2× sits inside the published 1.6×–4.3×, and
+  `coverNote` under it gives that range and says the map's own share is
+  measured in the field trial. Keep the note with the headline. The calculator is `1 / (1 − f)` on a
   stated assumption; the map's effect on f is presented as the hypothesis the
   pilot project would measure. Keep it that way: a defence buyer will ask for
   the source of every number.
 - **Its numbers are copies.** The scores (16 Nov 2026 run, below) are written
   out in `Landing.jsx` `SCORES` and in `landing/strings.js` (`scoreMeta`,
-  `scoreHonest`); the horizon table in `HORIZONS`; market figures and prices
-  in `strings.js` with their sources in its header. Re-measure one here and change it there. "Better than any
+  `scoreHonest`); the horizon table in `HORIZONS`, and the cover's
+  0.69–0.72 (`proof3Fig`) is its pooled range from 15 min to 2 h; market
+  figures and prices in `strings.js` with their sources in its header.
+  Re-measure one here and change it there. "Better than any
   single input" is a point-estimate statement — the sun-angle baseline's
   interval overlaps the model's.
-- **Section 08 is a sourced chronology of the field** (added 20 Nov 2026):
-  `TIMELINE` in `Landing.jsx`, 17 publications from 1980 to Aug 2026 in
+- **The appendix holds a sourced chronology of the field** (added 20 Nov
+  2026): `TIMELINE` in `Landing.jsx`, 17 publications from 1980 to Aug 2026 in
   four tracks (physics, in-flight soaring control, maps from flight data, AI
-  weather), then one ThermalSense row that links up to sections 05 and 07
-  rather than repeating figures. Each source with a `cite` is appended to the
+  weather), then one ThermalSense row that links to the product slide and the
+  horizon table rather than repeating figures. Each source with a `cite` is appended to the
   bibliography (`BIBLIOGRAPHY`); one without must already be in `REFS`, and a
   dev build warns otherwise. The "frontier" lines (`fr*`) claim only what that
   survey did *not find* — never that nobody does it. Two dates were left out
@@ -1018,7 +1074,12 @@ links keep working; the landing page links to both.
 - **Its copy lives in `landing/strings.js`, not `i18n/strings.js`**, so the
   map app's bundle does not carry a page of prose. Invariant 5 still holds: no
   string in a component, every key in both languages. A dev build warns in the
-  console on a missing key.
+  console on a missing key, which nobody saw when a scripted edit on 1 Dec
+  2026 deleted 221 English keys at once (a lazy regex matched from one
+  value's ending to a later one); the page fell back to Turkish and rendered
+  without an error. `tests/test_landing_strings.py` now fails on any key or
+  list-length mismatch. Edit that file by key, line by line, never with a
+  regex that can span values.
 - **`--mono` (B612 Mono) is Latin-only** — no ğ, ş or İ. It is for figures;
   translated text set in it falls back glyph by glyph. Decimals are set in the
   tabular sans instead, because a monospaced Turkish decimal comma reads as
@@ -1155,13 +1216,14 @@ ahead. Traps:
 The deployment target is 2 vCPU / 896 MB, and most odd-looking choices come from it.
 
 - `PREDICT_CONCURRENCY=1` — predictions are queued, not parallelised. Each is
-  core-bound and holds ~30 MB; `asyncio.to_thread` would otherwise hand out
-  `min(32, cpu_count+4)` threads, each spawning its own OpenMP pool.
+  core-bound and holds ~30 MB; without the semaphore every request would get a
+  thread at once, each spawning its own OpenMP pool.
 - `XGB_FIT_THREADS=1` (the background job yields cores), `XGB_PREDICT_THREADS`
   takes all of them.
-- `mem_limit: 3584m` on the app service. It was 700m from the 896 MB box
-  until 19 Nov 2026, then 1536m until 23 Nov; see the note at the end of this
-  section. At 3584m it is no longer a blast radius for the host — see there.
+- `mem_limit: 2560m` on the app service. It was 700m from the 896 MB box
+  until 19 Nov 2026, 1536m until 23 Nov and 3584m until 22 Dec; see the notes
+  at the end of this section. The host keeps ~1.3 GB, so a leak restarts the
+  container instead of starving sshd.
 - **Retention is now eviction, not deletion.** `_archive_job` writes every
   completed day to `ARCHIVE_DIR` as Parquet before `_purge_job` deletes it, and
   `purge_old_beacons` refuses to delete past the unbroken archived prefix — an
@@ -1239,7 +1301,8 @@ The deployment target is 2 vCPU / 896 MB, and most odd-looking choices come from
   job — would push sshd and the Azure agent into swap before the cgroup's
   OOM killer fires, which is the 18 Sep outage. Page cache alone cannot do
   that; the kernel reclaims it. If `memory_mb.cgroup.anon` climbs past
-  ~2 GB, go back to 2560m (host keeps ~1.3 GB). Check it
+  ~2 GB, go back to 2560m (host keeps ~1.3 GB) — it did, see the 22 Dec
+  entry below. Check it
   held with `/training/status` → `terrain.copernicus.blocks` (downloads
   today), `terrain.cached.dem` and `memory_mb` (process RSS, cgroup
   anon/file, refaults, times at max), which exist for exactly this — the
@@ -1252,6 +1315,50 @@ The deployment target is 2 vCPU / 896 MB, and most odd-looking choices come from
   re-measure the seed's duration with the warmer caches before raising it),
   `MAX_SAMPLE_GRIDS` (binds at 60, but it costs Open-Meteo calls and time,
   not RAM).
+- **2.4 GB of anonymous memory on 22 Dec 2026, of which ~1.1 GB was meant to be
+  there.** Read live, 17 days after the last deploy. The caches were measured
+  on a PC at the node's sizes:
+
+  | | MB |
+  |---|---|
+  | the process itself (live, just after the 4 Dec restart) | 330 |
+  | compressed DEM blocks (`DEM_RAW_CACHE_MB`) | 383 |
+  | full-resolution grids | 79 |
+  | archived weather kept as dicts (40,000 h assumed) | 68 |
+  | training buffer, 142k rows | 57 |
+  | aircraft trails, 280 × 600 points | 52 |
+  | terrain points 51, decoded DEM 32, elevation grids 19, other 4 | 106 |
+  | **reported by nothing** | **~1,300** |
+
+  The last line, split by when it appeared. Only the third is explained by a
+  measurement; the first two are the likeliest reading of three live figures:
+  - **~300 MB within a day of a restart** (the 27 Nov reading): freed memory
+    glibc did not give back. Too quick for the next one to explain.
+  - **~670 MB over the next 17 days**, ~40 a day. XGBoost's copies of retired
+    models can reach ~60 a day, if Linux never gives a new model an old one's
+    address. Windows nearly always does, so there the same code levels off.
+  - **~330 MB the night `/verification/summary?days=30` was read.** It decoded
+    every outcome before using any: 8× the stored JSON, over 1 GB for one
+    public GET (`vmhwm` 2,413 → 3,188).
+
+  Fixed: `in_own_thread`; the summary reads 500 outcomes at a time (128 → 8 MB
+  on 15 MB of JSON, output identical byte for byte); archived weather is an
+  index (0.12 KB an hour) plus the 5,000 hours last used; `predict()` reuses one
+  work array instead of copying 10 MB fifty times (~10% faster on a PC); and `MALLOC_*`
+  in the Dockerfile stops glibc raising its own thresholds. **None of it has run
+  on Linux yet, and only Linux can show the last one.** After a deploy read
+  `/training/status`: `memory_mb.heap.held_free` growing is the allocator;
+  `heap.in_use` growing with the caches full (`terrain.cached`,
+  `meteo_api.cached`, `feed.in_memory`) is something still holding on.
+  Expect 1.0–1.3 GB at rest, and up to ~1.9 GB in summer: 600-point trails for
+  the 2,200 aircraft of a July afternoon are ~400 MB, kept while a map is open.
+- **`mem_limit` went back to 2560m with that fix, by the rule above** (the
+  owner's decision, 22 Dec 2026). **Change it only through a deploy:**
+  `docker compose up -d` replaces the container, so the new process meets the
+  new cap at ~330 MB, while `docker update` applies it to a running one that may
+  already be over. If something still grows 40–60 MB a day, 2560m turns it into
+  a restart every three weeks or so; 3584m would have turned it into the 18 Sep
+  outage. Do not go lower: summer needs ~1.9 GB plus room for the DB cache.
 
 **Upstream ceilings:** Copernicus DEM has no key and no quota (the terrain
 default); OpenTopoData 1000 calls/day and 1 req/s, now only the fallback — as

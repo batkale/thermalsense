@@ -14,58 +14,58 @@
    the legend swatches that key those markers stay with them. See .dot below.
    --------------------------------------------------------------------------- */
 :root {
-  /* Night cockpit. The same navy-ink family as the landing page (landing.css),
-     so the two pages read as one product: chrome close to the map's own dark,
-     hairline rules instead of filled pills, colour kept for meaning. */
-  --bg-app:            #08121b;
-  --bg-chrome:         #0c1924;
-  --bg-surface:        #112231;
-  --bg-surface-hover:  #17293a;
-  --bg-sunken:         #0a1620;
-  --bg-elevated:       #0f1e2c;
-  --bg-active:         #1b3247;
+  /* Night cockpit in the brand's navy (theme/brand.css): the same family as
+     the landing page, so the two pages read as one product. Cobalt is for
+     what you can press; warm (--lift) means lift and nothing else. */
+  --bg-app:            var(--ts-navy-950);
+  --bg-chrome:         var(--ts-navy-900);
+  --bg-surface:        var(--ts-navy-800);
+  --bg-surface-hover:  var(--ts-cobalt-800);
+  --bg-sunken:         #081636;
+  --bg-elevated:       var(--ts-navy-850);
+  --bg-active:         var(--ts-cobalt-700);
 
-  --border:            #1f3446;
-  --border-strong:     #345067;
+  --border:            var(--ts-navy-700);
+  --border-strong:     var(--ts-navy-600);
 
-  --text-title:        #f2f7fb;
-  --text-bright:       #e9f1f8;
-  --text-primary:      #d6e2ec;
-  --text-body:         #b8c8d6;
-  --text-secondary:    #a9bccd;
-  --text-muted:        #8499ad;   /* 5.6:1 on --bg-chrome */
-  --text-faint:        #607890;   /* 3.7:1 — de-emphasised by role, so AA-large is the bar */
+  --text-title:        var(--ts-snow);
+  --text-bright:       var(--ts-snow);
+  --text-primary:      #d8e2f8;
+  --text-body:         var(--ts-navy-300);
+  --text-secondary:    #b0c0e6;
+  --text-muted:        var(--ts-navy-400);   /* 6.7:1 on --bg-chrome */
+  --text-faint:        var(--ts-navy-450);   /* 4.3:1 — de-emphasised by role, AA-large */
 
-  /* Interactive: the landing page's sky blue. Warm (--lift) means lift and is
-     used for nothing else, as on the landing page. */
-  --accent:            #7fc1f5;
-  --accent-strong:     #5aa9e6;
-  --lift:              #ff9a57;
+  --accent:            var(--ts-cobalt-400);
+  --accent-strong:     var(--ts-cobalt-300);
+  --lift:              var(--ts-orange-300);
 
-  --ok:                #6fd39a;
+  --ok:                var(--ts-green-300);
   --ok-soft:           #a7e3bf;
-  --warn:              #f2b25c;
-  --danger:            #ff7f78;
-  --gold-text:         #ffd23f;
-  --sky-text:          #8cc8ff;
+  --warn:              var(--ts-amber-300);
+  --danger:            var(--ts-coral-300);
+  --gold-text:         var(--ts-sun);
+  --sky-text:          var(--ts-cobalt-300);
   --place:             #d8c08c;   /* search tag for places: terrain sand */
 
-  --status-loading-bg: #0f2638;
-  --status-error-bg:   #2c1416;
-  --status-hint-bg:    #0f241b;
-  --status-retrain-bg: #0f2638;
+  --status-loading-bg: var(--ts-navy-850);
+  --status-error-bg:   #2c1420;
+  --status-hint-bg:    #0d2a2a;
+  --status-retrain-bg: var(--ts-navy-850);
 
-  --tag-glider-bg:     #13324a;
-  --tag-airport-bg:    #12301f;
-  --tag-place-bg:      #2e281a;
+  --tag-glider-bg:     var(--ts-cobalt-800);
+  --tag-airport-bg:    #10302a;
+  --tag-place-bg:      #2e2a26;
 
-  --btn-primary-bg:    #e9f1f8;
-  --btn-primary-fg:    #0b1723;
+  /* The primary action is cobalt in both themes: the brand colour is the
+     thing you press. */
+  --btn-primary-bg:    var(--ts-cobalt-500);
+  --btn-primary-fg:    var(--ts-white);
   --btn-secondary-bg:  transparent;
 
   --dot-ring:          transparent;
-  --shadow-bubble:     0 6px 18px rgba(0,0,0,0.5);
-  --shadow-dropdown:   0 8px 24px rgba(0,0,0,0.5);
+  --shadow-bubble:     0 6px 18px rgba(5,14,38,0.55);
+  --shadow-dropdown:   0 8px 24px rgba(5,14,38,0.55);
 
   --radius:            3px;   /* controls */
   --radius-lg:         5px;   /* panels */
@@ -78,54 +78,54 @@
 }
 
 :root[data-theme="light"] {
-  /* Chart paper: the landing page's daytime palette. */
-  --bg-app:            #e4ebf1;
-  --bg-chrome:         #f7f9fb;
-  --bg-surface:        #edf2f6;
-  --bg-surface-hover:  #e1e9f0;
-  --bg-sunken:         #e6edf3;
-  --bg-elevated:       #ffffff;
-  --bg-active:         #d5e3ef;
+  /* Daylight: the landing page's light palette, navy ink on cool white. */
+  --bg-app:            #e3eaf8;
+  --bg-chrome:         var(--ts-navy-50);
+  --bg-surface:        #eaf0fb;
+  --bg-surface-hover:  #dde6f7;
+  --bg-sunken:         var(--ts-navy-100);
+  --bg-elevated:       var(--ts-white);
+  --bg-active:         #d0ddf6;
 
-  --border:            #cfdae4;
-  --border-strong:     #9fb3c6;
+  --border:            var(--ts-navy-200);
+  --border-strong:     #9fb1d6;
 
-  --text-title:        #0d2236;
-  --text-bright:       #0d2236;
-  --text-primary:      #15293d;
-  --text-body:         #2c4256;
-  --text-secondary:    #3b5269;
-  --text-muted:        #536879;   /* 5.4:1 on --bg-surface */
-  --text-faint:        #71849a;   /* 3.6:1 — AA-large, as in dark */
+  --text-title:        var(--ts-navy-900);
+  --text-bright:       var(--ts-navy-900);
+  --text-primary:      #0f2350;
+  --text-body:         #2a3c66;
+  --text-secondary:    #33456e;
+  --text-muted:        var(--ts-navy-500);   /* 4.6:1 on --bg-surface */
+  --text-faint:        #7484a8;              /* AA-large, as in dark */
 
-  --accent:            #1b5fa6;
-  --accent-strong:     #1b5fa6;
-  --lift:              #b93d0a;
+  --accent:            var(--ts-cobalt-500);
+  --accent-strong:     var(--ts-cobalt-600);
+  --lift:              var(--ts-red);
 
-  --ok:                #157347;
+  --ok:                var(--ts-green-700);
   --ok-soft:           #12613c;
-  --warn:              #9c5208;
-  --danger:            #b42318;
-  --gold-text:         #8a6100;   /* #ffd23f is unreadable on white */
-  --sky-text:          #0b5c94;
+  --warn:              var(--ts-amber-800);
+  --danger:            var(--ts-coral-800);
+  --gold-text:         #8a6100;   /* the sun yellow is unreadable on white */
+  --sky-text:          var(--ts-cobalt-500);
   --place:             #7a5f1f;
 
-  --status-loading-bg: #dfeaf5;
+  --status-loading-bg: #dfe8fb;
   --status-error-bg:   #fbe4e1;
   --status-hint-bg:    #dff0e6;
-  --status-retrain-bg: #dfeaf5;
+  --status-retrain-bg: #dfe8fb;
 
-  --tag-glider-bg:     #dfeaf5;
+  --tag-glider-bg:     #dfe8fb;
   --tag-airport-bg:    #dff0e6;
   --tag-place-bg:      #f1e9d6;
 
-  --btn-primary-bg:    #0d2236;
-  --btn-primary-fg:    #f7f9fb;
+  --btn-primary-bg:    var(--ts-cobalt-500);
+  --btn-primary-fg:    var(--ts-white);
   --btn-secondary-bg:  transparent;
 
-  --dot-ring:          rgba(13,34,54,0.32);
-  --shadow-bubble:     0 6px 18px rgba(13,34,54,0.16);
-  --shadow-dropdown:   0 8px 24px rgba(13,34,54,0.14);
+  --dot-ring:          rgba(10,26,63,0.32);
+  --shadow-bubble:     0 6px 18px rgba(10,26,63,0.16);
+  --shadow-dropdown:   0 8px 24px rgba(10,26,63,0.14);
 
   color-scheme: light;
 }
@@ -925,12 +925,9 @@ button { font-family: inherit; }
 .legend-bar {
   height: 8px;
   border-radius: 1px;
+  /* The map's own scale (services/thermalColor.js), via the brand stops. */
   background: linear-gradient(to right,
-    rgba(20,180,255,0.7),
-    rgba(80,255,80,0.7),
-    rgba(255,200,0,0.7),
-    rgba(255,30,0,0.85)
-  );
+    var(--ts-heat-0), var(--ts-heat-1), var(--ts-heat-2), var(--ts-heat-3));
 }
 
 .legend-labels {
@@ -967,7 +964,7 @@ button { font-family: inherit; }
 /* ── Leaflet container fix ── */
 /* Stays dark in both themes: it shows only for the instant before the
    satellite tiles paint, and a white flash under them reads as a bug. */
-.leaflet-container { background: #0b1520; font-family: var(--sans); }
+.leaflet-container { background: var(--ts-navy-950); font-family: var(--sans); }
 
 /* Leaflet's controls sit on the imagery, so like everything drawn on it they
    stay dark in both themes. Square, hairline-edged: the panel look, not
@@ -981,23 +978,23 @@ button { font-family: inherit; }
 }
 .leaflet-bar a,
 .leaflet-touch .leaflet-bar a {
-  background: rgba(8,18,27,0.88);
-  color: #e9f1f8;
+  background: rgba(10,26,63,0.9);
+  color: var(--ts-snow);
   border-bottom-color: rgba(255,255,255,0.14);
   font-weight: 400;
 }
-.leaflet-bar a:hover { background: #17293a; color: #fff; }
+.leaflet-bar a:hover { background: var(--ts-cobalt-700); color: #fff; }
 .leaflet-bar a:first-child,
 .leaflet-bar a:last-child,
 .leaflet-touch .leaflet-bar a:first-child,
 .leaflet-touch .leaflet-bar a:last-child { border-radius: 0; }
 .leaflet-container .leaflet-control-attribution {
-  background: rgba(8,18,27,0.72);
-  color: #a9bccd;
+  background: rgba(10,26,63,0.75);
+  color: var(--ts-navy-300);
   font-size: 10px;
   line-height: 1.45;
 }
-.leaflet-control-attribution a { color: #cfe3f3; }
+.leaflet-control-attribution a { color: var(--ts-cobalt-200); }
 
 /* ── Raw data / product comparison ── */
 /* The split is clipping, not drawing. Every map canvas still spans the whole
@@ -1049,15 +1046,15 @@ button { font-family: inherit; }
   transform: translate(-50%, -50%);
   width: 34px; height: 34px;
   border-radius: 3px;
-  background: #e9f1f8;
-  color: #0b1723;
+  background: var(--ts-snow);
+  color: var(--ts-navy-900);
   display: flex;
   align-items: center;
   justify-content: center;
   box-shadow: 0 1px 6px rgba(0,0,0,0.55);
 }
 .cmp-grab:focus-visible .cmp-knob {
-  box-shadow: 0 0 0 3px #7fc1f5, 0 1px 6px rgba(0,0,0,0.55);
+  box-shadow: 0 0 0 3px var(--ts-cobalt-400), 0 1px 6px rgba(0,0,0,0.55);
 }
 
 .cmp-card {
@@ -1065,8 +1062,8 @@ button { font-family: inherit; }
   top: 12px;
   width: max-content;
   max-width: min(236px, 40vw);
-  background: rgba(8,18,27,0.9);
-  color: #d6e2ec;
+  background: rgba(10,26,63,0.9);
+  color: #d8e2f8;
   border: 1px solid rgba(255,255,255,0.16);
   border-radius: 3px;
   padding: 8px 10px;
@@ -1090,14 +1087,14 @@ button { font-family: inherit; }
   padding: 1px 5px;
   border-radius: 2px;
   background: rgba(255,255,255,0.16);
-  color: #d6e2ec;
+  color: #d8e2f8;
 }
-.cmp-card.built .cmp-tag { background: #7fc1f5; color: #0b1723; }
+.cmp-card.built .cmp-tag { background: var(--ts-cobalt-400); color: var(--ts-navy-950); }
 .cmp-title { font-size: 12px; font-weight: 700; color: #fff; }
 
 .cmp-rows { list-style: none; display: flex; flex-direction: column; gap: 4px; }
 .cmp-rows li { display: flex; align-items: flex-start; gap: 7px; }
-.cmp-hint { color: #a9bccd; font-style: italic; }
+.cmp-hint { color: var(--ts-navy-300); font-style: italic; }
 
 /* Each swatch is the mark its row is drawn with on the map, so the card doubles
    as the key for its half. */

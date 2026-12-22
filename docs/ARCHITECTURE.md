@@ -26,11 +26,13 @@ different view of the world from the same URL. It is also why serverless is
 impossible — the socket must stay open, the WebSocket must stay open, and the
 model and beacon DB must survive on disk.
 
-Two kinds of work are pushed off the loop with `asyncio.to_thread`, because both
-hold the GIL long enough to stall every other request in a single-process app:
+Two kinds of work are pushed off the loop onto a thread, because both hold the
+GIL long enough to stall every other request in a single-process app:
 
 - **Inference** (`model.predict`) — XGBoost releases the GIL inside its OpenMP
-  section, so a worker thread genuinely runs alongside the loop.
+  section, so a worker thread genuinely runs alongside the loop. It gets a thread
+  of its own (`in_own_thread`), not one from asyncio's pool: XGBoost keeps its
+  last result per thread and model until that thread exits.
 - **Track queries** (`fetch_glider_track`) — a synchronous SQLite read against a
   multi-million-row table.
 
@@ -50,7 +52,7 @@ GET /predict?lat&lon&alt&forecast_h
    ├─ build_feature_matrix()              -> (rows*cols, 22) float64
    │
    ├─ semaphore(PREDICT_CONCURRENCY=1)
-   │    to_thread: model.predict()        50 MC passes -> mean, std
+   │    in_own_thread: model.predict()    50 MC passes -> mean, std
    │
    ├─ _apply_ogn_fusion()                 add Gaussian bumps at circling gliders
    │
@@ -431,7 +433,7 @@ usable RAM, burstable CPU credits.
 |---|---|
 | Two concurrent predictions each saturate the cores and hold ~30 MB | `PREDICT_CONCURRENCY = 1` — a semaphore queues them. Everyone waits their turn; nobody is rejected and the box does not swap |
 | A background fit could starve serving | `XGB_FIT_THREADS = 1`, `XGB_PREDICT_THREADS` = all cores |
-| A leak or runaway `/seed` could take the box, including sshd | `mem_limit: 3584m` (700m until 19 Nov 2026, when the VM had long since grown to 3.9 GB; 1536m until 23 Nov). At 3584m this no longer covers the host: an app that filled it with anon would leave ~280 MB against the host's ~750 MB. Watch `memory_mb.cgroup.anon` in `/training/status`; 2560m restores a ~1.3 GB margin |
+| A leak or runaway `/seed` could take the box, including sshd | `mem_limit: 2560m` (700m until 19 Nov 2026, when the VM had long since grown to 3.9 GB; 1536m until 23 Nov; 3584m until 22 Dec, which left the host ~280 MB against its own ~750 MB). The host keeps ~1.3 GB, so the container restarts and sshd is left alone. Watch `memory_mb` in `/training/status` |
 | A flood of cheap requests | uvicorn `--limit-concurrency 64` as a backstop |
 | Beacon DB grows ~1.4 GB/day | `BEACON_RETENTION_DAYS = 2` |
 | Disk could still fill | `_disk_guard()` shortens retention below 3 GB free, floored at 1 day, capped at 2 rounds |

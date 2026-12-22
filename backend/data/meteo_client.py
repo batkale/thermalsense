@@ -570,8 +570,16 @@ def is_fallback_row(X):
 # survive the process.  Written as JSON Lines and appended: an append cannot
 # corrupt what is already on disk if the box dies mid-write, and a partial last
 # line is simply skipped on load.
+#
+# Only the file holds everything.  In memory there is an index — where on disk
+# each hour's line starts — and the last _HIST_KEEP records used.  The whole
+# cache used to be kept as dicts, ~1.5 KB an hour, never dropped and reported
+# nowhere: ~57 MB at 40,000 hours, and 1.5 GB for the million a year of feed
+# comes to.  The index is ~0.12 KB an hour, and a read from disk ~0.06 ms.
 _HIST_SNAP = 0.5
-_hist_cache: dict[str, dict] = {}
+_HIST_KEEP = 5_000                       # more hours than one nightly seed reads
+_hist_cache: dict[str, dict] = {}        # least recently used first
+_hist_where: dict[str, int] = {}         # key -> byte offset of its line on disk
 _hist_loaded = False
 _hist_pending: list[str] = []
 _HIST_FLUSH_EVERY = 50
@@ -593,31 +601,79 @@ def _hist_key(lat: float, lon: float, dt: datetime) -> str:
 
 
 def _hist_cache_load() -> None:
+    """Index the file on first use.  Its records are read back one at a time."""
     global _hist_loaded
     if _hist_loaded:
         return
     _hist_loaded = True
+    _hist_where.clear()
     p = _hist_path()
     if not p.exists():
         return
-    bad = 0
+    bad = pos = 0
     try:
-        with p.open("r", encoding="utf-8") as fh:
+        with p.open("rb") as fh:
             for line in fh:
                 try:
                     rec = json.loads(line)
-                    _hist_cache[rec["k"]] = rec["v"]
+                    rec["v"]                        # a line without one is unreadable
+                    _hist_where[rec["k"]] = pos     # a later line for a key wins
                 except Exception:
                     bad += 1
-        log.info(f"[meteo] historical cache: {len(_hist_cache):,} buckets"
+                pos += len(line)
+        log.info(f"[meteo] historical cache: {len(_hist_where):,} buckets"
                  + (f", {bad} unreadable line(s) skipped" if bad else ""))
     except Exception as exc:
         log.warning(f"[meteo] historical cache unreadable ({exc}) — starting empty")
 
 
+def _hist_read(key: str) -> dict | None:
+    """One record from its line on disk; None if it is not there after all."""
+    pos = _hist_where.get(key)
+    if pos is None:
+        return None
+    try:
+        with _hist_path().open("rb") as fh:
+            fh.seek(pos)
+            rec = json.loads(fh.readline())
+        if rec["k"] == key:
+            return rec["v"]
+        reason = "another record is there"
+    except Exception as exc:
+        reason = f"{type(exc).__name__}: {exc}"
+    log.warning(f"[meteo] cached hour {key} could not be read back ({reason}) — "
+                f"it will be fetched again")
+    del _hist_where[key]
+    return None
+
+
+def _hist_remember(key: str, value: dict) -> None:
+    """Hold a record as the most recently used, dropping the oldest over the limit."""
+    _hist_cache.pop(key, None)
+    _hist_cache[key] = value
+    while len(_hist_cache) > _HIST_KEEP:
+        # Only what can be read back: a record still waiting to be written stays.
+        oldest = next((k for k in _hist_cache
+                       if k in _hist_where and k not in _hist_pending), None)
+        if oldest is None:
+            break
+        del _hist_cache[oldest]
+
+
 def _hist_cache_get(key: str):
     _hist_cache_load()
-    return _hist_cache.get(key)
+    value = _hist_cache.get(key)
+    if value is None:
+        value = _hist_read(key)
+    if value is not None:
+        _hist_remember(key, value)
+    return value
+
+
+def _hist_cached(key: str) -> bool:
+    """Whether _hist_cache_get would answer, without reading the record."""
+    _hist_cache_load()
+    return key in _hist_cache or key in _hist_where
 
 
 def flush_historical_cache(force: bool = False) -> None:
@@ -627,9 +683,14 @@ def flush_historical_cache(force: bool = False) -> None:
     p = _hist_path()
     try:
         p.parent.mkdir(parents=True, exist_ok=True)
-        with p.open("a", encoding="utf-8") as fh:
+        where = {}
+        with p.open("ab") as fh:
+            pos = fh.seek(0, 2)
             for k in _hist_pending:
-                fh.write(json.dumps({"k": k, "v": _hist_cache[k]}) + "\n")
+                where[k] = pos
+                pos += fh.write((json.dumps({"k": k, "v": _hist_cache[k]}) + "\n").encode())
+        # Only once the file is closed: until then the lines may not be in it.
+        _hist_where.update(where)
         _hist_pending.clear()
     except Exception as exc:
         log.warning(f"[meteo] historical cache write failed: {exc}")
@@ -637,7 +698,7 @@ def flush_historical_cache(force: bool = False) -> None:
 
 def _hist_cache_put(key: str, value: dict) -> dict:
     _hist_cache_load()
-    _hist_cache[key] = value
+    _hist_remember(key, value)
     _hist_pending.append(key)
     flush_historical_cache()
     return value
@@ -645,7 +706,15 @@ def _hist_cache_put(key: str, value: dict) -> dict:
 
 def historical_cached(lat: float, lon: float, dt: datetime) -> bool:
     """Whether fetch_meteo_historical would answer this hour without a call."""
-    return _hist_cache_get(_hist_key(lat, lon, dt)) is not None
+    return _hist_cached(_hist_key(lat, lon, dt))
+
+
+def cache_status() -> dict:
+    """What the two weather caches hold, for /training/status."""
+    return {"forecasts": len(_live_cache),           # emptied every hour
+            "archived_on_disk": len(_hist_where),    # 0 until the first seed reads it
+            "archived_in_memory": len(_hist_cache),
+            "archived_limit": _HIST_KEEP}
 
 
 def _hist_record(hourly: dict, i: int) -> dict:
@@ -761,7 +830,7 @@ def plan_historical_ranges(points) -> list[tuple[float, float, list[datetime]]]:
     cells: dict[tuple[float, float], dict[str, datetime]] = {}
     for lat, lon, dt in points:
         key = _hist_key(lat, lon, dt)
-        if _hist_cache_get(key) is None:
+        if not _hist_cached(key):
             cells.setdefault(_hist_cell(lat, lon), {})[key] = dt
 
     plan = []
@@ -784,7 +853,7 @@ async def fetch_meteo_historical_range(lat: float, lon: float, dts: list[datetim
     Each hour lands under exactly the key, as exactly the record,
     fetch_meteo_historical would have written for it, which then answers it
     from the cache.  Only the hours asked for are kept: the response carries
-    every hour of every day in the span, and the cache lives in memory whole.
+    every hour of every day in the span, and the cache on disk is for ever.
 
     Returns how many hours were cached.  A failure caches nothing and raises
     nothing — those hours are simply still missing, and fetch_meteo_historical
@@ -822,7 +891,7 @@ async def fetch_meteo_historical_range(lat: float, lon: float, dts: list[datetim
     for dt in dts:
         key = _hist_key(la, lo, dt)
         i = slot.get(dt.strftime("%Y-%m-%dT%H"))
-        if i is None or _hist_cache_get(key) is not None:
+        if i is None or _hist_cached(key):
             continue
         try:
             record = _hist_record(hourly, i)

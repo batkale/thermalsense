@@ -30,7 +30,7 @@ const DEPOSIT     = 0.17;   // evidence per second of circling in full lift. Wit
                             // or every thermal saturates to the same red blob.
 const TRAIL_LEN   = 64;
 const PREWARM_S   = 55;     // simulated before the first frame, so it never opens blank
-const GROUND      = '#0b1219';
+const GROUND      = '#050e26';   // --ts-navy-950 (theme/brand.css)
 
 const GOLD = '255,215,0';        // circling — matches .dot.yellow in the app
 const SKY  = '140,200,255';      // cruising — matches .dot.blue
