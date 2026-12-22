@@ -257,11 +257,18 @@ def _ledger_with(path, n, units_each=80, horizons=(15, 60)) -> int:
         metrics = {"n_pos": int(label.sum()), "n_neg": int(units_each - label.sum()),
                    "pos_hot": int(label.sum()) // 3, "units": units}
         status = ("supported", "contradicted", "unverifiable")[i % 3]
-        forecasts.append((i + 1, at, at, horizons[i % len(horizons)], "s", 47, 11, 47, 11, .05,
-                          .0005, 201, 201, 1500, 1000, "v", 0, 0, 0, .5, "{}", "[]"))
+        forecasts.append({
+            "id": i + 1, "issued_at": at, "target_at": at, "horizon_min": horizons[i % len(horizons)],
+            "site": "s", "lat": 47, "lon": 11, "grid_lat": 47, "grid_lon": 11, "radius": .05,
+            "grid_res": .0005, "rows": 201, "cols": 201, "alt_amsl": 1500, "alt_agl": 1000,
+            "model_version": "v", "meteo_fallback": 0, "no_insolation": 0, "fusion_weight": 0,
+            "peak": .5, "meteo": "{}", "thermals": "[]"})
         outcomes.append((i + 1, at, 1, status, None, json.dumps(metrics, separators=(",", ":"))))
-    con.executemany(f"INSERT INTO forecasts VALUES ({','.join('?' * 22)})", forecasts)
-    con.executemany("INSERT INTO outcomes VALUES (?,?,?,?,?,?)", outcomes)
+    cols = list(forecasts[0])                  # by name: the table may gain columns
+    con.executemany(f"INSERT INTO forecasts ({','.join(cols)}) "
+                    f"VALUES ({','.join(':' + c for c in cols)})", forecasts)
+    con.executemany("INSERT INTO outcomes (forecast_id, scored_at, rules_version, status, reason, "
+                    "metrics) VALUES (?,?,?,?,?,?)", outcomes)
     con.commit()
     con.close()
     return sum(len(o[5]) for o in outcomes)
